@@ -1,0 +1,17 @@
+/target/
+**/target/
+**/dist/
+**/Backups/
+**/__pycache__/
+*.npno
+*.wav
+*.sf2
+*.rpp
+*.rpp-bak
+*.so
+*.dll
+*.vst3
+*.clap
+instrument.path
+pad-samples/
+.DS_Store

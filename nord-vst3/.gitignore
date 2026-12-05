@@ -1,0 +1,6 @@
+/target/
+*.npno
+*.wav
+*.flac
+instrument.path
+

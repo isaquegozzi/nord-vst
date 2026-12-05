@@ -1,0 +1,32 @@
+[package]
+name = "nord-vst3"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Unofficial research VST3/CLAP wrapper for privately owned NPNO samples"
+
+[workspace]
+members = ["xtask"]
+resolver = "2"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+standalone = ["nih_plug/standalone"]
+
+[[bin]]
+name = "nord-standalone"
+path = "src/bin/nord-standalone.rs"
+required-features = ["standalone"]
+
+[dependencies]
+nord-engine = { path = "../nord-engine" }
+nord-format = "=0.8.0"
+nih_plug = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683", default-features = false, features = ["vst3"] }
+nih_plug_egui = { git = "https://github.com/robbert-vdh/nih-plug.git", rev = "de421011f41a6d10fc8c7a6084e4f4dee0143683" }
+
+[profile.release]
+lto = "thin"
+

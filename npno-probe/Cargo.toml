@@ -1,0 +1,10 @@
+[package]
+name = "npno-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+nord-format = "=0.8.0"
+memmap2 = "=0.9.9"
+
