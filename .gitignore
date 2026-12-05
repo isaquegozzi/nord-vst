@@ -4,8 +4,11 @@
 **/Backups/
 **/__pycache__/
 *.npno
+*.nsmp4
 *.wav
+*.flac
 *.sf2
+*.sfz
 *.rpp
 *.rpp-bak
 *.so

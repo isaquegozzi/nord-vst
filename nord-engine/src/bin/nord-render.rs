@@ -1,32 +1,33 @@
 //! Deterministic stereo MIDI-event rendering for offline evaluation in REAPER.
-use nord_engine::{Engine, Instrument, VelocityMode};
+//! Accepts any supported sample bank format: `.sf2`, `.sfz`, or `.npno`.
+use nord_engine::{Engine, VelocityMode, load_bank};
 use std::error::Error;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 || args.len() > 4 {
-        return Err("Usage: nord-render <source.npno> <output.wav> [sample-rate=48000]".into());
+        return Err(
+            "Usage: nord-render <source.sf2|source.sfz|source.npno> <output.wav> [sample-rate=48000]"
+                .into(),
+        );
     }
     let rate: u32 = args.get(3).map_or(Ok(48_000), |s| s.parse())?;
     if !(32_000..=192_000).contains(&rate) {
         return Err("Invalid sample rate".into());
     }
     let time = Instant::now();
-    let piano = Instrument::load(Path::new(&args[1]))?;
+    let bank = load_bank(Path::new(&args[1]))?;
     eprintln!(
-        "Decoded {}: {} strokes in {:.2}s",
-        piano.name,
-        piano.samples.len(),
+        "Loaded {} [{} / {}]: {} samples in {:.2}s",
+        bank.name(),
+        bank.format(),
+        bank.variant(),
+        bank.sample_count(),
         time.elapsed().as_secs_f64()
     );
-    eprintln!(
-        "C4 attacks, exact layers: {:?}",
-        piano.layers(60, nord_format::formats::npno::Bank::Attack)
-    );
-    let mut engine = Engine::new(Arc::new(piano), rate as f64);
+    let mut engine = Engine::from_bank(bank, rate as f64);
     engine.velocity_mode = VelocityMode::Distributed;
     if std::env::var_os("NORD_AUDITION_RAW_PCM").is_some() {
         if rate != 35_002 {

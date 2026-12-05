@@ -447,7 +447,7 @@ impl Rack {
         }
     }
 
-    fn volume<'a>(self, params: &'a NordParams) -> &'a IntParam {
+    fn volume(self, params: &NordParams) -> &IntParam {
         match self {
             Self::A => &params.rack_a_level,
             Self::B => &params.rack_b_level,
@@ -469,24 +469,23 @@ impl Rack {
     }
 }
 
-fn rack_tile(ui: &mut Ui, piano: PianoKind, selected: bool) -> bool {
-    let button = egui::Button::new(
-        RichText::new(piano.label())
-            .size(11.0)
-            .color(WHITE)
-            .strong(),
-    )
-    .fill(if selected {
-        Color32::from_rgb(153, 19, 35)
-    } else {
-        Color32::from_rgb(43, 48, 56)
-    })
-    .stroke(Stroke::new(
-        1.0_f32,
-        if selected { ACCENT } else { OUTLINE },
-    ))
-    .corner_radius(egui::CornerRadius::same(4));
-    let response = ui.add_sized([ui.available_width().max(80.0), 43.0], button);
+fn rack_tile(ui: &mut Ui, label: &str, selected: bool, available: bool) -> bool {
+    let text_color = if available { WHITE } else { MUTED };
+    let button = egui::Button::new(RichText::new(label).size(11.0).color(text_color).strong())
+        .fill(if selected {
+            Color32::from_rgb(153, 19, 35)
+        } else {
+            Color32::from_rgb(43, 48, 56)
+        })
+        .stroke(Stroke::new(
+            1.0_f32,
+            if selected { ACCENT } else { OUTLINE },
+        ))
+        .corner_radius(egui::CornerRadius::same(4));
+    let response = ui.add_enabled_ui(available, |ui| {
+        ui.add_sized([ui.available_width().max(80.0), 43.0], button)
+    });
+    let response = response.inner;
     let rect = response.rect;
     line(
         ui,
@@ -516,6 +515,15 @@ fn rack_tile(ui: &mut Ui, piano: PianoKind, selected: bool) -> bool {
     response.clicked()
 }
 
+fn slot_display(bridge: &UiBridge, piano: PianoKind) -> (String, bool) {
+    if let Ok(catalog) = bridge.status.catalog.read() {
+        let available = !catalog.is_open_source_mode || catalog.slot(piano).is_some();
+        (catalog.slot_label(piano), available)
+    } else {
+        (piano.label().to_owned(), true)
+    }
+}
+
 fn rack_library(
     ui: &mut Ui,
     setter: &ParamSetter<'_>,
@@ -534,7 +542,8 @@ fn rack_library(
     // At narrow widths stack keys; otherwise use four rows of two keys.
     if ui.available_width() < 235.0 {
         for piano in PianoKind::ALL {
-            if rack_tile(ui, piano, selected == piano) {
+            let (label, available) = slot_display(bridge, piano);
+            if rack_tile(ui, &label, selected == piano, available) {
                 rack.choose(setter, params, piano);
                 bridge.request(piano);
             }
@@ -544,7 +553,8 @@ fn rack_library(
         for pair in PianoKind::ALL.chunks(2) {
             ui.columns(2, |columns| {
                 for (index, piano) in pair.iter().copied().enumerate() {
-                    if rack_tile(&mut columns[index], piano, selected == piano) {
+                    let (label, available) = slot_display(bridge, piano);
+                    if rack_tile(&mut columns[index], &label, selected == piano, available) {
                         rack.choose(setter, params, piano);
                         bridge.request(piano);
                     }
@@ -586,14 +596,22 @@ fn rack_status(ui: &mut Ui, rack: Rack, bridge: &UiBridge, on: bool) {
     let phase = status.phase.load(Ordering::Acquire);
     let active = PianoKind::from_index(status.active.load(Ordering::Acquire) as i32);
     let requested = PianoKind::from_index(status.requested.load(Ordering::Acquire) as i32);
+    let (requested_label, _) = slot_display(bridge, requested);
+    let active_label = status
+        .active_label
+        .lock()
+        .ok()
+        .filter(|text| !text.is_empty())
+        .map(|text| text.clone())
+        .unwrap_or_else(|| slot_display(bridge, active).0);
     let (text, color) = match phase {
         LOADING => (
-            format!("LOADING  /  {}", requested.label()),
+            format!("LOADING  /  {requested_label}"),
             Color32::from_rgb(255, 202, 116),
         ),
-        READY => (format!("READY  /  {}", active.label()), GREEN),
+        READY => (format!("READY  /  {active_label}"), GREEN),
         FAILED => (
-            format!("LOAD ERROR  /  {}", requested.label()),
+            format!("LOAD ERROR  /  {requested_label}"),
             Color32::from_rgb(255, 145, 156),
         ),
         _ => ("STANDBY".to_owned(), MUTED),
@@ -617,16 +635,15 @@ fn rack_status(ui: &mut Ui, rack: Rack, bridge: &UiBridge, on: bool) {
                 .strong(),
         );
     });
-    if phase == FAILED {
-        if let Ok(error) = status.error.lock() {
-            if !error.is_empty() {
-                ui.label(
-                    RichText::new(error.as_str())
-                        .size(10.0)
-                        .color(Color32::from_rgb(255, 200, 206)),
-                );
-            }
-        }
+    if phase == FAILED
+        && let Ok(error) = status.error.lock()
+        && !error.is_empty()
+    {
+        ui.label(
+            RichText::new(error.as_str())
+                .size(10.0)
+                .color(Color32::from_rgb(255, 200, 206)),
+        );
     }
 }
 
@@ -669,8 +686,9 @@ fn rack_panel(
             }
         });
         ui.add_space(3.0);
+        let (title_label, _) = slot_display(bridge, rack.piano(params));
         ui.label(
-            RichText::new(rack.piano(params).label())
+            RichText::new(title_label)
                 .size(15.0)
                 .color(WHITE)
                 .strong(),
@@ -1106,15 +1124,15 @@ fn pad_status(ui: &mut Ui, enabled: bool, sound: i32, phase: &AtomicU8, error: &
             .strong(),
         );
     });
-    if enabled && phase == 3 {
-        if let Ok(error) = error.try_lock() {
-            if !error.is_empty() {
-                ui.colored_label(
-                    Color32::from_rgb(255, 192, 199),
-                    RichText::new(error.as_str()).size(10.0),
-                );
-            }
-        }
+    if enabled
+        && phase == 3
+        && let Ok(error) = error.try_lock()
+        && !error.is_empty()
+    {
+        ui.colored_label(
+            Color32::from_rgb(255, 192, 199),
+            RichText::new(error.as_str()).size(10.0),
+        );
     }
 }
 
@@ -1255,10 +1273,10 @@ fn output(ui: &mut Ui, setter: &ParamSetter<'_>, params: &NordParams) {
             );
             ui.vertical(|ui| {
                 ui.add_space(14.0);
-                ui.label(RichText::new("NPNO LEVEL").size(11.0).color(MUTED).strong());
+                ui.label(RichText::new("BANK GAIN").size(11.0).color(MUTED).strong());
                 row_choices(ui, setter, &params.library_gain, &[(1, "ON"), (0, "OFF")]);
                 ui.add_space(8.0);
-                muted(ui, "ON aplica o ganho gravado na biblioteca.");
+                muted(ui, "ON aplica o ganho gravado na biblioteca (NPNO/SF2/SFZ).");
                 ui.add_space(7.0);
                 muted(ui, "0.0 dB = volume unitário. Ajuste o Master para o mix.");
             });
@@ -1318,7 +1336,7 @@ fn acoustics(ui: &mut Ui, setter: &ParamSetter<'_>, params: &NordParams) {
                 ui.add_space(18.0);
                 muted(ui, "Ressonância simpática adicional.");
                 ui.add_space(7.0);
-                muted(ui, "Experimental e independente das amostras NPNO.");
+                muted(ui, "Experimental e independente das amostras.");
                 ui.add_space(7.0);
                 muted(ui, "0% = sem processamento de ressonância extra.");
             });
@@ -1507,16 +1525,22 @@ fn header(
     );
 }
 
-pub(crate) fn draw(
-    context: &egui::Context,
-    setter: &ParamSetter<'_>,
-    params: &NordParams,
-    bridge: &UiBridge,
-    bridge_b: &UiBridge,
-    telemetry: &VelocityTelemetry,
-    pad_phase: &AtomicU8,
-    pad_error: &Mutex<String>,
-) {
+pub(crate) struct UiView<'a> {
+    pub(crate) params: &'a NordParams,
+    pub(crate) bridge: &'a UiBridge,
+    pub(crate) bridge_b: &'a UiBridge,
+    pub(crate) telemetry: &'a VelocityTelemetry,
+    pub(crate) pad_phase: &'a AtomicU8,
+    pub(crate) pad_error: &'a Mutex<String>,
+}
+
+pub(crate) fn draw(context: &egui::Context, setter: &ParamSetter<'_>, view: &UiView<'_>) {
+    let params = view.params;
+    let bridge = view.bridge;
+    let bridge_b = view.bridge_b;
+    let telemetry = view.telemetry;
+    let pad_phase = view.pad_phase;
+    let pad_error = view.pad_error;
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(RED).inner_margin(egui::Margin::same(12)))
         .show(context, |ui| {
@@ -1584,7 +1608,7 @@ pub(crate) fn draw(
                     ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new("nord").size(16.0).strong().color(WHITE));
-                        ui.label(RichText::new("•  INDEPENDENT RESEARCH PLAYER  •  NOT AFFILIATED WITH NORD KEYBOARDS").size(10.0).color(WHITE));
+                        ui.label(RichText::new("•  OPEN-SOURCE DSP PLAYER (SF2 / SFZ / NPNO)  •  NOT AFFILIATED WITH NORD KEYBOARDS").size(10.0).color(WHITE));
                     });
                 });
         });

@@ -1,11 +1,11 @@
 //! GUI selection and loading coordination. MIDI callback never touches the filesystem.
-use nord_engine::{Engine, Instrument};
+use nord_engine::{Engine, SampleBank, load_bank_with_sf2_preset, sf2};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak, mpsc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PianoKind {
@@ -90,7 +90,7 @@ fn absolute_instrument_path(path: PathBuf, source: &str) -> Result<PathBuf, Stri
         Ok(path)
     } else {
         Err(format!(
-            "{source} must contain an absolute .npno file path: {}",
+            "{source} must contain an absolute sample bank (.sf2, .sfz, or .npno) file path: {}",
             path.display()
         ))
     }
@@ -99,7 +99,7 @@ fn absolute_instrument_path(path: PathBuf, source: &str) -> Result<PathBuf, Stri
 #[cfg(windows)]
 fn config_file_path(get_env: &impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, String> {
     let app_data = environment_path(get_env, "APPDATA")
-        .ok_or("Set NORD_NPNO_PATH or NORD_NPNO_DIR, or configure APPDATA\\Nord\\instrument.path (APPDATA is missing)")?;
+        .ok_or("Set NORD_BANK_PATH / NORD_NPNO_PATH or NORD_BANK_DIR / NORD_NPNO_DIR, or configure APPDATA\\Nord\\instrument.path (APPDATA is missing)")?;
     Ok(app_data.join("Nord").join("instrument.path"))
 }
 
@@ -107,7 +107,7 @@ fn config_file_path(get_env: &impl Fn(&str) -> Option<OsString>) -> Result<PathB
 fn config_file_path(get_env: &impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, String> {
     let config_home = environment_path(get_env, "XDG_CONFIG_HOME")
         .or_else(|| environment_path(get_env, "HOME").map(|home| home.join(".config")))
-        .ok_or("Set NORD_NPNO_PATH or NORD_NPNO_DIR, or configure HOME/XDG_CONFIG_HOME for nord-vst3/instrument.path")?;
+        .ok_or("Set NORD_BANK_PATH / NORD_NPNO_PATH or NORD_BANK_DIR / NORD_NPNO_DIR, or configure HOME/XDG_CONFIG_HOME for nord-vst3/instrument.path")?;
     Ok(config_home.join("nord-vst3").join("instrument.path"))
 }
 
@@ -115,6 +115,9 @@ fn configured_file_with(
     get_env: &impl Fn(&str) -> Option<OsString>,
     read_config: &impl Fn(&Path) -> io::Result<String>,
 ) -> Result<PathBuf, String> {
+    if let Some(path) = environment_path(get_env, "NORD_BANK_PATH") {
+        return absolute_instrument_path(path, "NORD_BANK_PATH");
+    }
     if let Some(path) = environment_path(get_env, "NORD_NPNO_PATH") {
         return absolute_instrument_path(path, "NORD_NPNO_PATH");
     }
@@ -122,7 +125,7 @@ fn configured_file_with(
     let contents = read_config(&config).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             format!(
-                "No NPNO instrument configured: {} is missing. Set NORD_NPNO_PATH to an absolute .npno file, or NORD_NPNO_DIR to the sample directory",
+                "No sample bank configured: {} is missing. Point NORD_BANK_PATH (or NORD_NPNO_PATH) to a .sf2/.sfz/.npno file, or NORD_BANK_DIR (or NORD_NPNO_DIR) to a bank folder",
                 config.display()
             )
         } else {
@@ -132,7 +135,7 @@ fn configured_file_with(
     let trimmed = contents.trim().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Err(format!(
-            "Empty instrument path in {}. Set an absolute .npno file path",
+            "Empty instrument path in {}. Set an absolute .sf2, .sfz, or .npno file path",
             config.display()
         ));
     }
@@ -175,25 +178,45 @@ pub(crate) fn initial_kind() -> PianoKind {
     configured_file()
         .ok()
         .and_then(|p| {
-            p.file_name()
+            if let Some(known) = p
+                .file_name()
                 .and_then(|s| s.to_str())
                 .and_then(PianoKind::from_filename)
+            {
+                return Some(known);
+            }
+            if is_open_bank_path(&p) {
+                return Some(PianoKind::Astoria);
+            }
+            None
         })
         .unwrap_or(PianoKind::Felt)
+}
+
+fn is_open_bank_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sf2") || ext.eq_ignore_ascii_case("sfz"))
+}
+
+pub(crate) fn has_explicit_directory() -> bool {
+    std::env::var_os("NORD_BANK_DIR").is_some_and(|value| !value.is_empty())
+        || std::env::var_os("NORD_NPNO_DIR").is_some_and(|value| !value.is_empty())
 }
 
 fn sample_directory_with(
     get_env: &impl Fn(&str) -> Option<OsString>,
     read_config: &impl Fn(&Path) -> io::Result<String>,
 ) -> Result<PathBuf, String> {
-    if let Some(dir) = environment_path(get_env, "NORD_NPNO_DIR") {
-        if dir.is_absolute() {
-            return Ok(dir);
+    for key in ["NORD_BANK_DIR", "NORD_NPNO_DIR"] {
+        if let Some(dir) = environment_path(get_env, key) {
+            if dir.is_absolute() {
+                return Ok(dir);
+            }
+            return Err(format!(
+                "{key} must be an absolute directory: {}",
+                dir.display()
+            ));
         }
-        return Err(format!(
-            "NORD_NPNO_DIR must be an absolute directory: {}",
-            dir.display()
-        ));
     }
     let path = configured_file_with(get_env, read_config)?;
     Ok(path
@@ -209,93 +232,385 @@ pub(crate) fn sample_directory() -> Result<PathBuf, String> {
 // The host calls prepare_engine(root.join(kind.filename())), including on the
 // first load. Allow a configured instrument to have a custom filename: its
 // exact path wins for the initial kind, while other selections still use the
-// standard filenames beside it. An explicit NORD_NPNO_DIR takes precedence.
+// standard filenames beside it. An explicit NORD_BANK_DIR / NORD_NPNO_DIR
+// takes precedence.
 fn resolve_instrument_path(
     requested: &Path,
     configured: Option<&Path>,
     explicit_directory: bool,
 ) -> PathBuf {
-    if !explicit_directory {
-        if let (Some(kind), Some(configured)) = (
+    if !explicit_directory
+        && let (Some(kind), Some(configured)) = (
             requested
                 .file_name()
                 .and_then(|name| name.to_str())
                 .and_then(PianoKind::from_filename),
             configured,
-        ) {
-            let initial = configured
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(PianoKind::from_filename)
-                .unwrap_or(PianoKind::Felt);
-            if kind == initial && configured.parent() == requested.parent() {
-                return configured.to_path_buf();
-            }
+        )
+    {
+        let initial = configured
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(PianoKind::from_filename)
+            .unwrap_or(PianoKind::Felt);
+        if kind == initial && configured.parent() == requested.parent() {
+            return configured.to_path_buf();
         }
     }
     requested.to_path_buf()
 }
 
 fn effective_instrument_path(requested: &Path) -> PathBuf {
-    if std::env::var_os("NORD_NPNO_DIR").is_some_and(|value| !value.is_empty()) {
+    if has_explicit_directory() {
         return requested.to_path_buf();
     }
     resolve_instrument_path(requested, configured_file().ok().as_deref(), false)
 }
 
+/// Resolved bank target for one of the 8 rack buttons (`.npno`, `.sf2`, or `.sfz`).
+/// Stored off the RT thread and queried only by `initialize()`, loader workers, and GUI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BankTarget {
+    pub(crate) path: PathBuf,
+    pub(crate) sf2_preset: Option<(u16, u16)>,
+    pub(crate) label: String,
+    pub(crate) format_tag: &'static str,
+}
+
+/// 8-slot rack library catalog supporting both proprietary `.npno` directories
+/// and open-source `.sf2`/`.sfz` banks without changing saved DAW parameter IDs.
+#[derive(Debug, Clone)]
+pub(crate) struct SlotCatalog {
+    slots: [Option<BankTarget>; 8],
+    pub(crate) is_open_source_mode: bool,
+}
+
+impl SlotCatalog {
+    pub(crate) fn default_npno(root: &Path) -> Self {
+        let slots = std::array::from_fn(|index| {
+            let kind = PianoKind::ALL[index];
+            Some(BankTarget {
+                path: root.join(kind.filename()),
+                sf2_preset: None,
+                label: kind.label().to_owned(),
+                format_tag: "NPNO",
+            })
+        });
+        Self {
+            slots,
+            is_open_source_mode: false,
+        }
+    }
+
+    /// Discover banks in `root` (and optional `configured_file`) on setup threads.
+    ///
+    /// - If standard `.npno` libraries exist (or `configured_file` is `.npno`),
+    ///   uses the classic 8 Nord slots identically to previous releases.
+    /// - Otherwise, if a single `.sf2` is configured (or sole `.sf2` in `root`),
+    ///   populates up to 8 slots from its melodic presets (e.g. GM Piano 0..7).
+    /// - Otherwise populates up to 8 slots from discovered `.sf2` / `.sfz` files.
+    pub(crate) fn discover(
+        root: &Path,
+        configured_file: Option<&Path>,
+        explicit_directory: bool,
+    ) -> Self {
+        let configured_is_npno = configured_file
+            .and_then(|p| p.extension())
+            .is_some_and(|e| e.eq_ignore_ascii_case("npno"));
+        let has_known_npno = PianoKind::ALL
+            .iter()
+            .any(|kind| root.join(kind.filename()).is_file());
+        if configured_is_npno || has_known_npno {
+            let slots = std::array::from_fn(|index| {
+                let kind = PianoKind::ALL[index];
+                let requested = root.join(kind.filename());
+                let resolved =
+                    resolve_instrument_path(&requested, configured_file, explicit_directory);
+                let label = if resolved != requested {
+                    pretty_stem(&resolved).unwrap_or_else(|| kind.label().to_owned())
+                } else {
+                    kind.label().to_owned()
+                };
+                Some(BankTarget {
+                    path: resolved,
+                    sf2_preset: None,
+                    label,
+                    format_tag: "NPNO",
+                })
+            });
+            return Self {
+                slots,
+                is_open_source_mode: false,
+            };
+        }
+
+        // Single explicitly configured .sf2 file -> expose up to 8 melodic presets.
+        if !explicit_directory
+            && let Some(file) = configured_file
+            && file.is_file()
+            && file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("sf2"))
+            && let Some(catalog) = Self::from_single_sf2(file)
+        {
+            return catalog;
+        }
+
+        // Scan directory for open-source .sf2 / .sfz files.
+        let mut discovered = scan_open_banks(root);
+        if let Some(file) = configured_file
+            && file.is_file()
+            && is_open_bank_path(file)
+            && !discovered.iter().any(|existing| existing == file)
+        {
+            discovered.insert(0, file.to_path_buf());
+        } else if let Some(file) = configured_file
+            && let Some(pos) = discovered.iter().position(|existing| existing == file)
+        {
+            let chosen = discovered.remove(pos);
+            discovered.insert(0, chosen);
+        }
+
+        if discovered.len() == 1
+            && discovered[0]
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("sf2"))
+            && let Some(catalog) = Self::from_single_sf2(&discovered[0])
+        {
+            return catalog;
+        }
+
+        if !discovered.is_empty() {
+            let mut slots: [Option<BankTarget>; 8] = std::array::from_fn(|_| None);
+            for (slot, path) in slots.iter_mut().zip(discovered.into_iter().take(8)) {
+                let format_tag = if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("sf2"))
+                {
+                    "SF2"
+                } else {
+                    "SFZ"
+                };
+                let label = pretty_stem(&path).unwrap_or_else(|| format_tag.to_owned());
+                *slot = Some(BankTarget {
+                    path,
+                    sf2_preset: None,
+                    label,
+                    format_tag,
+                });
+            }
+            return Self {
+                slots,
+                is_open_source_mode: true,
+            };
+        }
+
+        Self::default_npno(root)
+    }
+
+    fn from_single_sf2(path: &Path) -> Option<Self> {
+        let presets = sf2::list_presets(path).ok()?;
+        let mut melodic: Vec<_> = presets.iter().filter(|p| p.bank < 128).cloned().collect();
+        if melodic.is_empty() {
+            melodic = presets;
+        }
+        melodic.sort_by_key(|p| (p.bank, p.program));
+        if melodic.is_empty() {
+            return None;
+        }
+        let mut slots: [Option<BankTarget>; 8] = std::array::from_fn(|_| None);
+        if melodic.len() == 1 {
+            let only = &melodic[0];
+            let label = if only.name.is_empty() {
+                pretty_stem(path).unwrap_or_else(|| "SoundFont 2".to_owned())
+            } else {
+                only.name.clone()
+            };
+            slots[0] = Some(BankTarget {
+                path: path.to_path_buf(),
+                sf2_preset: Some((only.bank, only.program)),
+                label,
+                format_tag: "SF2",
+            });
+        } else {
+            for (slot, preset) in slots.iter_mut().zip(melodic.into_iter().take(8)) {
+                let label = if preset.name.is_empty() {
+                    format!("Preset {}:{}", preset.bank, preset.program)
+                } else {
+                    preset.name
+                };
+                *slot = Some(BankTarget {
+                    path: path.to_path_buf(),
+                    sf2_preset: Some((preset.bank, preset.program)),
+                    label,
+                    format_tag: "SF2",
+                });
+            }
+        }
+        Some(Self {
+            slots,
+            is_open_source_mode: true,
+        })
+    }
+
+    pub(crate) fn slot(&self, kind: PianoKind) -> Option<&BankTarget> {
+        self.slots.get(kind as usize)?.as_ref()
+    }
+
+    /// Resolve the target to load for `kind`, falling back to slot 0 if an
+    /// open-source catalog has fewer than 8 populated slots.
+    pub(crate) fn target_for(&self, kind: PianoKind) -> Option<&BankTarget> {
+        self.slot(kind)
+            .or_else(|| self.slots.iter().flatten().next())
+    }
+
+    pub(crate) fn slot_label(&self, kind: PianoKind) -> String {
+        if let Some(target) = self.slot(kind) {
+            if self.is_open_source_mode {
+                format!("{} [{}]", target.label, target.format_tag)
+            } else {
+                target.label.clone()
+            }
+        } else if self.is_open_source_mode {
+            "—".to_owned()
+        } else {
+            kind.label().to_owned()
+        }
+    }
+}
+
+fn pretty_stem(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?.trim();
+    if stem.is_empty() {
+        return None;
+    }
+    Some(stem.replace(['_', '-'], " "))
+}
+
+fn scan_open_banks(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return found;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file() && is_open_bank_path(&path) {
+            found.push(path);
+        } else if path.is_dir() {
+            subdirs.push(path);
+        }
+    }
+    // If top-level folder has no .sf2/.sfz directly, look one level deeper
+    // (common when extracting Salamander Grand Piano SFZ folders).
+    if found.is_empty() {
+        subdirs.sort();
+        for dir in subdirs {
+            if let Ok(sub_entries) = std::fs::read_dir(dir) {
+                for entry in sub_entries.flatten() {
+                    let path = entry.path();
+                    if path.is_file() && is_open_bank_path(&path) {
+                        found.push(path);
+                    }
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| {
+        let a_name = a
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let b_name = b
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        a_name.cmp(&b_name)
+    });
+    found
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BankCacheKey {
+    path: PathBuf,
+    sf2_preset: Option<(u16, u16)>,
+}
+
 // Cache only weak references. A strong reference here used to pin *every*
-// decoded 200 MB NPNO for the whole lifetime of REAPER, even after all racks
-// switched away from it. Active rack engines already own Arc<Instrument>, so
-// the cache can still share their PCM without retaining unused gigabytes.
-static CACHE: OnceLock<Mutex<HashMap<PathBuf, Weak<Instrument>>>> = OnceLock::new();
+// decoded library for the whole lifetime of the DAW, even after all racks
+// switched away from it. Active rack engines already own Arc<dyn SampleBank>,
+// so the cache can still share their PCM without retaining unused gigabytes.
+static CACHE: OnceLock<Mutex<HashMap<BankCacheKey, Weak<dyn SampleBank>>>> = OnceLock::new();
 // One large decode at a time across Rack A, Rack B and plugin instances.
 // Keep this separate from CACHE so a corrupt decoder panic does not poison
 // access to otherwise healthy cached instruments.
 static DECODE_SERIALIZER: Mutex<()> = Mutex::new(());
 
-fn cache_insert<T>(cache: &mut HashMap<PathBuf, Weak<T>>, path: PathBuf, value: &Arc<T>) {
+fn cache_insert<K: Eq + std::hash::Hash, T: ?Sized>(
+    cache: &mut HashMap<K, Weak<T>>,
+    key: K,
+    value: &Arc<T>,
+) {
     cache.retain(|_, entry| entry.strong_count() > 0);
-    cache.insert(path, Arc::downgrade(value));
+    cache.insert(key, Arc::downgrade(value));
 }
 
 pub(crate) fn prepare_engine(path: &Path, rate: f64) -> Result<Engine, String> {
+    let resolved = effective_instrument_path(path);
+    prepare_engine_with_preset(&resolved, None, rate)
+}
+
+pub(crate) fn prepare_engine_target(target: &BankTarget, rate: f64) -> Result<Engine, String> {
+    prepare_engine_with_preset(&target.path, target.sf2_preset, rate)
+}
+
+fn prepare_engine_with_preset(
+    path: &Path,
+    sf2_preset: Option<(u16, u16)>,
+    rate: f64,
+) -> Result<Engine, String> {
     if !path.is_absolute() {
-        return Err(format!("NPNO path must be absolute: {}", path.display()));
+        return Err(format!(
+            "Sample bank path must be absolute: {}",
+            path.display()
+        ));
     }
-    let path = effective_instrument_path(path);
+    let key = BankCacheKey {
+        path: path.to_path_buf(),
+        sf2_preset,
+    };
     let serial = DECODE_SERIALIZER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    // Serialize expensive NPNO decoding across both loader workers. Keep the
-    // mutex until the new instrument is ready to avoid parallel peak-memory
-    // spikes; weak cache entries share audio only while at least one rack is
-    // actively using that library.
+    // Serialize expensive decoding across both loader workers. Keep the mutex
+    // until the new bank is ready to avoid parallel peak-memory spikes.
     let cached = cache
         .lock()
-        .map_err(|_| "NPNO cache mutex poisoned".to_string())?
-        .get(&path)
+        .map_err(|_| "Sample bank cache mutex poisoned".to_string())?
+        .get(&key)
         .and_then(Weak::upgrade);
-    let instrument = if let Some(instrument) = cached {
-        instrument
+    let bank: Arc<dyn SampleBank> = if let Some(bank) = cached {
+        bank
     } else {
         if !path.is_file() {
             return Err(format!(
-                "NPNO instrument missing or inaccessible: {}. Check NORD_NPNO_DIR, NORD_NPNO_PATH or instrument.path",
+                "Sample bank missing or inaccessible: {}. Set NORD_BANK_PATH / NORD_BANK_DIR (or NORD_NPNO_DIR / instrument.path) to a valid .sf2, .sfz, or .npno file",
                 path.display()
             ));
         }
-        let instrument = Arc::new(
-            Instrument::load(&path).map_err(|error| format!("{}: {error}", path.display()))?,
-        );
-        let mut instruments = cache
+        let bank = load_bank_with_sf2_preset(path, sf2_preset)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut banks = cache
             .lock()
-            .map_err(|_| "NPNO cache mutex poisoned".to_string())?;
-        cache_insert(&mut instruments, path, &instrument);
-        instrument
+            .map_err(|_| "Sample bank cache mutex poisoned".to_string())?;
+        cache_insert(&mut banks, key, &bank);
+        bank
     };
     drop(serial);
-    Ok(Engine::new(instrument, rate))
+    Ok(Engine::from_bank(bank, rate))
 }
 
 pub(crate) const UNLOADED: u8 = 0;
@@ -309,6 +624,11 @@ pub(crate) struct Status {
     pub(crate) requested: AtomicU8,
     pub(crate) generation: AtomicU64,
     pub(crate) error: Mutex<String>,
+    /// Human-readable active bank name (e.g. `"Acoustic Grand [SF2]"`).
+    /// Written only by `initialize()` / loader threads and read only by the GUI.
+    pub(crate) active_label: Mutex<String>,
+    /// Discovered 8-slot catalog. Never touched on the real-time audio thread.
+    pub(crate) catalog: RwLock<SlotCatalog>,
 }
 
 impl Status {
@@ -319,6 +639,20 @@ impl Status {
             requested: AtomicU8::new(selected as u8),
             generation: AtomicU64::new(0),
             error: Mutex::new(String::new()),
+            active_label: Mutex::new(String::new()),
+            catalog: RwLock::new(SlotCatalog::default_npno(Path::new(""))),
+        }
+    }
+
+    pub(crate) fn set_active_label(&self, engine: &Engine) {
+        if let Ok(mut guard) = self.active_label.lock() {
+            *guard = format!("{} [{}]", engine.bank().name(), engine.bank().format());
+        }
+    }
+
+    pub(crate) fn set_catalog(&self, catalog: SlotCatalog) {
+        if let Ok(mut guard) = self.catalog.write() {
+            *guard = catalog;
         }
     }
 }
@@ -381,23 +715,35 @@ pub(crate) fn loader_loop(
         if request.generation != status.generation.load(Ordering::Acquire) {
             continue;
         }
-        let file = root.join(request.kind.filename());
+        let target = status
+            .catalog
+            .read()
+            .ok()
+            .and_then(|catalog| catalog.target_for(request.kind).cloned())
+            .filter(|target| target.path.is_absolute());
         // A malformed sample decoder must not silently kill the loader and
         // leave the editor stuck at LOADING for the remainder of the session.
-        let preparation = std::panic::catch_unwind(|| prepare_engine(&file, request.sample_rate))
-            .unwrap_or_else(|payload| {
-                let details = payload
-                    .downcast_ref::<String>()
-                    .map(String::as_str)
-                    .or_else(|| payload.downcast_ref::<&str>().copied())
-                    .unwrap_or("unknown decoder panic");
-                Err(format!("Piano loading failed unexpectedly: {details}"))
-            });
+        let preparation = std::panic::catch_unwind(|| match &target {
+            Some(resolved) => prepare_engine_target(resolved, request.sample_rate),
+            None => {
+                let file = root.join(request.kind.filename());
+                prepare_engine(&file, request.sample_rate)
+            }
+        })
+        .unwrap_or_else(|payload| {
+            let details = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown decoder panic");
+            Err(format!("Piano loading failed unexpectedly: {details}"))
+        });
         match preparation {
             Ok(engine) => {
                 if request.generation != status.generation.load(Ordering::Acquire) {
                     continue; // Drop stale engine here on background thread.
                 }
+                status.set_active_label(&engine);
                 if sender.send(Loaded { request, engine }).is_err() {
                     break;
                 }
@@ -628,6 +974,59 @@ mod tests {
                 .unwrap_err()
                 .contains("absolute")
         );
+    }
+
+    #[test]
+    fn open_source_env_vars_take_priority_over_legacy_npno_vars() {
+        let dir = PathBuf::from(TEST_DIR);
+        let bank_file = dir.join("SalamanderGrand.sf2");
+        let env = |key: &str| match key {
+            "NORD_BANK_PATH" => Some(bank_file.clone().into_os_string()),
+            "NORD_NPNO_PATH" => Some(OsString::from("/ignored/legacy.npno")),
+            _ => None,
+        };
+        assert_eq!(
+            configured_file_with(&env, &|_| panic!("must not read config")),
+            Ok(bank_file)
+        );
+        let dir_env = |key: &str| match key {
+            "NORD_BANK_DIR" => Some(dir.clone().into_os_string()),
+            "NORD_NPNO_DIR" => Some(OsString::from("/ignored/dir")),
+            _ => None,
+        };
+        assert_eq!(
+            sample_directory_with(&dir_env, &|_| panic!("must not read config")),
+            Ok(dir)
+        );
+    }
+
+    #[test]
+    fn slot_catalog_discovers_sfz_and_sf2_files_in_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "nord-catalog-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sfz_a = dir.join("01_Grand_Piano.sfz");
+        let sfz_b = dir.join("02_Electric_Piano.sfz");
+        std::fs::write(&sfz_a, "<region> sample=a.wav\n").unwrap();
+        std::fs::write(&sfz_b, "<region> sample=b.wav\n").unwrap();
+
+        let catalog = SlotCatalog::discover(&dir, Some(&sfz_b), false);
+        assert!(catalog.is_open_source_mode);
+        // Explicitly configured file moves to slot 0!
+        assert_eq!(catalog.slot(PianoKind::Astoria).unwrap().path, sfz_b);
+        assert_eq!(catalog.slot(PianoKind::Royal).unwrap().path, sfz_a);
+        assert!(catalog.slot(PianoKind::Soft).is_none());
+        // Unpopulated slots fall back cleanly to slot 0 so saved projects still play.
+        assert_eq!(catalog.target_for(PianoKind::Felt).unwrap().path, sfz_b);
+        assert!(catalog.slot_label(PianoKind::Astoria).contains("[SFZ]"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

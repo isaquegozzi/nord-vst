@@ -1,9 +1,9 @@
 [package]
 name = "nord-vst3"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
-description = "Unofficial research VST3/CLAP wrapper for privately owned NPNO samples"
+description = "Open-source Rust DSP piano plugin (VST3/CLAP/Standalone) supporting SF2, SFZ, and NPNO sample banks"
 
 [workspace]
 members = ["xtask"]

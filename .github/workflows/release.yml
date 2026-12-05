@@ -1,0 +1,277 @@
+name: Release (Linux x64 & Windows x64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_label:
+        description: 'Optional artifact label for manual runs (e.g. rc1)'
+        required: false
+        default: 'snapshot'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-x64:
+    name: Build Linux x64 (VST3 + CLAP + Standalone)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux audio and windowing build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            file \
+            libasound2-dev \
+            libjack-jackd2-dev \
+            libgl1-mesa-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxcb1-dev \
+            libxcb-dri2-0-dev \
+            libxcb-icccm4-dev \
+            libxcb-xfixes0-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            nord-engine -> target
+            nord-vst3 -> target
+            npno-probe -> target
+
+      - name: Run DSP and zero-allocation RT tests
+        run: |
+          (cd nord-engine && cargo test --locked)
+          (cd nord-vst3 && cargo test --locked)
+
+      - name: Build VST3, CLAP, and Standalone binaries
+        working-directory: nord-vst3
+        run: |
+          cargo xtask bundle nord-vst3 --release
+          cargo build --locked --release --features standalone --bin nord-standalone
+
+      - name: Stage, verify, and archive Linux x64 release bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          dist="dist/linux-x64"
+          stage="$dist/Nord-Linux-x64"
+          rm -rf "$dist"
+          mkdir -p "$stage"
+
+          # Copy VST3 bundle (keeping outer bundle directory and inner ELF module aligned)
+          vst_src="nord-vst3/target/bundled/nord-vst3.vst3"
+          cp -a "$vst_src" "$stage/Nord.vst3"
+          inner_so="$stage/Nord.vst3/Contents/x86_64-linux/nord-vst3.so"
+          if [[ -f "$inner_so" ]]; then
+            mv "$inner_so" "$stage/Nord.vst3/Contents/x86_64-linux/Nord.so"
+          fi
+          vst_bin="$(find "$stage/Nord.vst3/Contents/x86_64-linux" -maxdepth 1 -type f | head -n 1)"
+          test -f "$vst_bin"
+          file "$vst_bin" | grep -q 'ELF 64-bit.*x86-64'
+
+          # Copy CLAP plugin and standalone app
+          cp -a "nord-vst3/target/bundled/nord-vst3.clap" "$stage/Nord.clap"
+          file "$stage/Nord.clap" | grep -q 'ELF 64-bit.*x86-64'
+
+          cp -a "nord-vst3/target/release/nord-standalone" "$stage/nord-standalone"
+          chmod +x "$stage/nord-standalone"
+          file "$stage/nord-standalone" | grep -q 'ELF 64-bit.*x86-64'
+
+          cp -a README.md LICENSE nord-vst3/instrument.path.example "$stage/"
+
+          # Guard: never ship proprietary or sample assets in releases
+          if find "$stage" -type f \( -iname '*.npno' -o -iname '*.nsmp4' -o -iname '*.sf2' -o -iname '*.sfz' -o -iname '*.wav' \) | grep -q .; then
+            echo "ERROR: Unexpected sample file found in Linux release stage!" >&2
+            exit 1
+          fi
+
+          (cd "$dist" && tar -czf "Nord-Linux-x64.tar.gz" "Nord-Linux-x64")
+          (cd "$dist" && sha256sum "Nord-Linux-x64.tar.gz" > "Nord-Linux-x64.tar.gz.sha256")
+          cat "$dist/Nord-Linux-x64.tar.gz.sha256"
+
+      - name: Upload Linux x64 release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: |
+            dist/linux-x64/Nord-Linux-x64.tar.gz
+            dist/linux-x64/Nord-Linux-x64.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  build-windows-x64:
+    name: Build Windows x64 (VST3 + CLAP + Standalone)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            nord-engine -> target
+            nord-vst3 -> target
+            npno-probe -> target
+
+      - name: Run DSP and zero-allocation RT tests
+        run: |
+          Push-Location nord-engine
+          try { cargo test --locked } finally { Pop-Location }
+          Push-Location nord-vst3
+          try { cargo test --locked } finally { Pop-Location }
+
+      - name: Build VST3, CLAP, and Standalone binaries
+        working-directory: nord-vst3
+        run: |
+          cargo xtask bundle nord-vst3 --release
+          cargo build --locked --release --features standalone --bin nord-standalone
+
+      - name: Stage, verify PE/AMD64 headers, and archive Windows x64 release bundle
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          function Assert-WindowsX64Pe {
+            param([Parameter(Mandatory = $true)][string]$Path)
+            if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+              throw "Missing Windows binary: $Path"
+            }
+            $stream = [System.IO.File]::OpenRead($Path)
+            $reader = [System.IO.BinaryReader]::new($stream)
+            try {
+              if ($stream.Length -lt 512 -or $reader.ReadUInt16() -ne 0x5A4D) {
+                throw "Not a PE binary: $Path"
+              }
+              $stream.Position = 0x3C
+              $peOffset = $reader.ReadInt32()
+              $stream.Position = $peOffset
+              if ($reader.ReadUInt32() -ne 0x00004550) { throw "Invalid PE signature: $Path" }
+              if ($reader.ReadUInt16() -ne 0x8664) { throw "Not AMD64 PE binary: $Path" }
+            }
+            finally { $reader.Dispose() }
+          }
+
+          $dist = Join-Path $PWD 'dist/windows-x64'
+          $stage = Join-Path $dist 'Nord-Windows-x64'
+          if (Test-Path -LiteralPath $dist) { Remove-Item -LiteralPath $dist -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+
+          $vstSrc = 'nord-vst3/target/bundled/nord-vst3.vst3'
+          $vstDst = Join-Path $stage 'Nord.vst3'
+          Copy-Item -LiteralPath $vstSrc -Destination $vstDst -Recurse
+          $innerSrc = Join-Path $vstDst 'Contents/x86_64-win/nord-vst3.vst3'
+          $innerDst = Join-Path $vstDst 'Contents/x86_64-win/Nord.vst3'
+          Move-Item -LiteralPath $innerSrc -Destination $innerDst
+          Assert-WindowsX64Pe -Path $innerDst
+
+          $clapDst = Join-Path $stage 'Nord.clap'
+          Copy-Item -LiteralPath 'nord-vst3/target/bundled/nord-vst3.clap' -Destination $clapDst
+          Assert-WindowsX64Pe -Path $clapDst
+
+          $standaloneDst = Join-Path $stage 'nord-standalone.exe'
+          Copy-Item -LiteralPath 'nord-vst3/target/release/nord-standalone.exe' -Destination $standaloneDst
+          Assert-WindowsX64Pe -Path $standaloneDst
+
+          Copy-Item -LiteralPath 'README.md' -Destination $stage
+          Copy-Item -LiteralPath 'LICENSE' -Destination $stage
+          Copy-Item -LiteralPath 'nord-vst3/WINDOWS.md' -Destination $stage
+          Copy-Item -LiteralPath 'nord-vst3/instrument.path.example' -Destination $stage
+
+          $forbidden = @(Get-ChildItem -LiteralPath $stage -Recurse -File | Where-Object {
+            $_.Extension -match '^\.(npno|nsmp4|sf2|sfz|wav|flac)$'
+          })
+          if ($forbidden.Count -gt 0) {
+            throw 'Packaging aborted: sample files must never be bundled in releases.'
+          }
+
+          $zipPath = Join-Path $dist 'Nord-Windows-x64.zip'
+          Compress-Archive -LiteralPath (Get-ChildItem -LiteralPath $stage).FullName -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  Nord-Windows-x64.zip" | Set-Content -LiteralPath "$zipPath.sha256" -Encoding Ascii
+          Write-Host "$hash  Nord-Windows-x64.zip"
+
+      - name: Upload Windows x64 release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: |
+            dist/windows-x64/Nord-Windows-x64.zip
+            dist/windows-x64/Nord-Windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Assemble SHA-256 Checksums & Publish GitHub Release
+    needs: [build-linux-x64, build-windows-x64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download platform archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Build and verify combined SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum Nord-Linux-x64.tar.gz Nord-Windows-x64.zip > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload combined checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: release-assets/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Create GitHub Release (on v* tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ### Nord VST — Prebuilt Bundles (Linux x64 & Windows x64)
+
+            Each archive contains **Nord.vst3**, **Nord.clap**, and the **nord-standalone** desktop app (no proprietary or third-party sample files included).
+
+            To play immediately with a free open-source SoundFont (`.sf2`) or `.sfz` piano, see the **2-Minute Quickstart** in `README.md`.
+
+            Verify downloads with `SHA256SUMS.txt`:
+            ```bash
+            sha256sum -c SHA256SUMS.txt
+            ```
+          files: |
+            release-assets/Nord-Linux-x64.tar.gz
+            release-assets/Nord-Linux-x64.tar.gz.sha256
+            release-assets/Nord-Windows-x64.zip
+            release-assets/Nord-Windows-x64.zip.sha256
+            release-assets/SHA256SUMS.txt

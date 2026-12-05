@@ -682,17 +682,16 @@ impl NordPiano {
                 self.ui_b.status.phase.store(FAILED, Ordering::Release);
             }
         }
-        if let Some(receiver) = self.retired_receiver.take() {
-            if let Err(error) = std::thread::Builder::new()
+        if let Some(receiver) = self.retired_receiver.take()
+            && let Err(error) = std::thread::Builder::new()
                 .name("nord-engine-retire".into())
                 .spawn(move || {
                     while let Ok(old) = receiver.recv() {
                         drop(old);
                     }
                 })
-            {
-                eprintln!("Nord SAFE: piano retire spawn failed: {error}");
-            }
+        {
+            eprintln!("Nord SAFE: piano retire spawn failed: {error}");
         }
         if let Some(receiver) = self.pad_requests_receiver.take() {
             let sender = self.pad_loaded_sender.clone();
@@ -731,17 +730,16 @@ impl NordPiano {
                 self.pad_phase.store(PAD_FAILED, Ordering::Release);
             }
         }
-        if let Some(receiver) = self.pad_retired_receiver.take() {
-            if let Err(error) = std::thread::Builder::new()
+        if let Some(receiver) = self.pad_retired_receiver.take()
+            && let Err(error) = std::thread::Builder::new()
                 .name("nord-pad-retire".into())
                 .spawn(move || {
                     while let Ok(engine) = receiver.recv() {
                         drop(engine);
                     }
                 })
-            {
-                eprintln!("Nord SAFE: PAD retire spawn failed: {error}");
-            }
+        {
+            eprintln!("Nord SAFE: PAD retire spawn failed: {error}");
         }
     }
 
@@ -804,11 +802,12 @@ impl NordPiano {
         if enabled && (selection_changed || (self.pad_engine.is_none() && phase == PAD_UNLOADED)) {
             self.request_pad(kind);
         }
-        if !enabled && self.pad_was_enabled {
-            if let Some(engine) = &mut self.pad_engine {
-                engine.all_notes_off();
-                engine.set_sustain_position(0);
-            }
+        if !enabled
+            && self.pad_was_enabled
+            && let Some(engine) = &mut self.pad_engine
+        {
+            engine.all_notes_off();
+            engine.set_sustain_position(0);
         }
         self.pad_was_enabled = enabled;
         self.receive_ready_pad();
@@ -1068,10 +1067,10 @@ impl NordPiano {
                 if let Some(engine) = &mut self.engine {
                     engine.note_on(note, mapped);
                 }
-                if self.params.rack_b_enabled.value() != 0 {
-                    if let Some(engine) = &mut self.engine_b {
-                        engine.note_on(note, mapped);
-                    }
+                if self.params.rack_b_enabled.value() != 0
+                    && let Some(engine) = &mut self.engine_b
+                {
+                    engine.note_on(note, mapped);
                 }
                 if self.pad_was_enabled
                     && pad_accepts_note(
@@ -1079,10 +1078,9 @@ impl NordPiano {
                         self.params.pad_low_note.value(),
                         self.params.pad_high_note.value(),
                     )
+                    && let Some(engine) = &mut self.pad_engine
                 {
-                    if let Some(engine) = &mut self.pad_engine {
-                        engine.note_on(note, mapped);
-                    }
+                    engine.note_on(note, mapped);
                 }
             }
             MidiAction::NoteOff(note) => {
@@ -1107,10 +1105,10 @@ impl NordPiano {
                 if let Some(engine) = &mut self.engine {
                     engine.set_sustain_position(value);
                 }
-                if self.params.rack_b_enabled.value() != 0 {
-                    if let Some(engine) = &mut self.engine_b {
-                        engine.set_sustain_position(value);
-                    }
+                if self.params.rack_b_enabled.value() != 0
+                    && let Some(engine) = &mut self.engine_b
+                {
+                    engine.set_sustain_position(value);
                 }
                 if let Some(engine) = &mut self.pad_engine {
                     engine.set_sustain_position(value);
@@ -1169,6 +1167,178 @@ impl NordPiano {
                 self.apply_action(action);
             }
             *next_event = pull_next();
+        }
+    }
+
+    /// Per-block control synchronization executed at the top of `Plugin::process()`.
+    /// Lock-free and zero-allocation; separated so integration tests can verify
+    /// the exact same real-time path under a strict allocation counter.
+    fn process_block_control(&mut self) {
+        // Host automation or project restoration may change the persisted
+        // piano parameter without opening our GUI. This sends a Copy message
+        // through a bounded lock-free path; no file operations or decoding.
+        let desired = selected_piano(&self.params);
+        if desired as u8 != self.ui.status.requested.load(Ordering::Acquire) {
+            self.ui.request(desired);
+        }
+        let desired_b = selected_piano_b(&self.params);
+        let enabled_b = self.params.rack_b_enabled.value() != 0;
+        let phase_b = self.ui_b.status.phase.load(Ordering::Acquire);
+        if desired_b as u8 != self.ui_b.status.requested.load(Ordering::Acquire)
+            || (enabled_b
+                && self.engine_b.is_none()
+                && (phase_b == UNLOADED || (phase_b == FAILED && !self.rack_b_was_enabled)))
+        {
+            self.ui_b.request(desired_b);
+        }
+        // Change engines at block boundary only, discarding previous voices.
+        self.receive_ready_engine();
+        self.receive_ready_engine_b();
+        self.update_rack_b_enabled();
+        self.sync_pad();
+        // Host automation can change Timbre without reopening the GUI; this
+        // calls only the RT-safe mode setter, never audio decoding or file I/O.
+        self.sync_soft_algorithm();
+        self.sync_timbre();
+        self.sync_resonance();
+        self.sync_dynamic_compression();
+        self.sync_library_gain();
+        self.sync_long_sustain();
+    }
+}
+
+/// Real-time audio callback audit harness used by `tests/rt_no_alloc.rs` to
+/// prove zero heap allocations / deallocations across Dual Rack A+B, MIDI
+/// dispatch, parameter sync, and block-boundary hot-swap retirement.
+#[doc(hidden)]
+pub mod rt_audit {
+    use super::*;
+
+    pub struct Harness {
+        plugin: NordPiano,
+        retire_handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Harness {
+        pub fn new(rack_a: Engine, rack_b: Engine, sample_rate: f64) -> Self {
+            let mut plugin = NordPiano::default();
+            let params = NordParams {
+                rack_b_enabled: IntParam::new(
+                    "Rack B Enabled",
+                    1,
+                    IntRange::Linear { min: 0, max: 1 },
+                ),
+                rack_a_level: IntParam::new(
+                    "Rack A Volume",
+                    100,
+                    IntRange::Linear { min: 0, max: 100 },
+                ),
+                rack_b_level: IntParam::new(
+                    "Rack B Volume",
+                    70,
+                    IntRange::Linear { min: 0, max: 100 },
+                ),
+                ..Default::default()
+            };
+            plugin.params = Arc::new(params);
+            plugin.engine = Some(rack_a);
+            plugin.engine_b = Some(rack_b);
+            plugin.rack_b_was_enabled = true;
+            plugin.rack_smoothing_coefficient =
+                1.0 - (-1.0 / (sample_rate * 0.012)).exp() as f32;
+            plugin
+                .ui
+                .sample_rate_bits
+                .store(sample_rate.to_bits(), Ordering::Release);
+            plugin
+                .ui_b
+                .sample_rate_bits
+                .store(sample_rate.to_bits(), Ordering::Release);
+            plugin.ui.status.phase.store(READY, Ordering::Release);
+            plugin.ui_b.status.phase.store(READY, Ordering::Release);
+            let retire_handle = plugin.retired_receiver.take().map(|rx| {
+                std::thread::spawn(move || {
+                    while let Ok(old) = rx.recv() {
+                        drop(old);
+                    }
+                })
+            });
+            Self {
+                plugin,
+                retire_handle,
+            }
+        }
+
+        /// Enqueue an already-prepared replacement engine for Rack A (simulating
+        /// the background loader thread completing before the next audio block).
+        pub fn stage_rack_a_hot_swap(&self, replacement: Engine, sample_rate: f64) {
+            let kind = selected_piano(&self.plugin.params);
+            let generation = self
+                .plugin
+                .ui
+                .status
+                .generation
+                .fetch_add(1, Ordering::AcqRel)
+                + 1;
+            self.plugin
+                .ui
+                .status
+                .requested
+                .store(kind as u8, Ordering::Release);
+            let _ = self.plugin.loaded_sender.try_send(Loaded {
+                request: Request {
+                    kind,
+                    generation,
+                    sample_rate,
+                },
+                engine: replacement,
+            });
+        }
+
+        /// Execute the exact per-block real-time sequence run inside `Plugin::process()`.
+        pub fn process_block(
+            &mut self,
+            left: &mut [f32],
+            right: &mut [f32],
+            events: &[NoteEvent<()>],
+        ) {
+            self.plugin.process_block_control();
+            let frames = left.len().min(right.len());
+            if frames == 0 {
+                self.plugin.process_event_flush(events.iter().copied());
+                return;
+            }
+            let mut cursor = 0usize;
+            let mut next_event = events.first().copied();
+            if next_event.is_some() {
+                cursor = 1;
+            }
+            for sample_index in 0..frames {
+                self.plugin
+                    .process_events_at(sample_index as u32, &mut next_event, || {
+                        let ev = events.get(cursor).copied();
+                        if ev.is_some() {
+                            cursor += 1;
+                        }
+                        ev
+                    });
+                let gain = util::db_to_gain(self.plugin.params.output_gain.smoothed.next());
+                let stereo = self.plugin.render_mixed_frame(gain);
+                left[sample_index] = stereo[0];
+                right[sample_index] = stereo[1];
+            }
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            // Drop plugin first so retired_sender closes and retire thread exits cleanly.
+            let dummy = NordPiano::default();
+            let old = std::mem::replace(&mut self.plugin, dummy);
+            drop(old);
+            if let Some(handle) = self.retire_handle.take() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -1255,12 +1425,14 @@ impl Plugin for NordPiano {
                 ui_panel::draw(
                     context,
                     setter,
-                    &params,
-                    &bridge,
-                    &bridge_b,
-                    &velocity_telemetry,
-                    &pad_phase,
-                    &pad_error,
+                    &ui_panel::UiView {
+                        params: &params,
+                        bridge: &bridge,
+                        bridge_b: &bridge_b,
+                        telemetry: &velocity_telemetry,
+                        pad_phase: &pad_phase,
+                        pad_error: &pad_error,
+                    },
                 );
                 // Needed because decoding takes seconds and no UI event fires
                 // automatically when the background loader completes.
@@ -1349,8 +1521,16 @@ impl Plugin for NordPiano {
                 return true;
             }
         };
+        let configured = selection::configured_file().ok();
+        let catalog = selection::SlotCatalog::discover(
+            &root,
+            configured.as_deref(),
+            selection::has_explicit_directory(),
+        );
+        self.ui.status.set_catalog(catalog.clone());
+        self.ui_b.status.set_catalog(catalog.clone());
         if safe_mode_requested() {
-            eprintln!("Nord SAFE MODE: generic host UI and background NPNO/PAD loading enabled");
+            eprintln!("Nord SAFE MODE: generic host UI and background bank/PAD loading enabled");
             self.ui.status.phase.store(UNLOADED, Ordering::Release);
             self.ui_b.status.phase.store(UNLOADED, Ordering::Release);
             self.start_safe_mode_workers(root);
@@ -1363,12 +1543,18 @@ impl Plugin for NordPiano {
             }
             return true;
         }
-        let prepared = selection::prepare_engine(
-            &root.join(selected.filename()),
-            f64::from(buffer_config.sample_rate),
-        );
+        let prepared = match catalog.target_for(selected) {
+            Some(target) => {
+                selection::prepare_engine_target(target, f64::from(buffer_config.sample_rate))
+            }
+            None => selection::prepare_engine(
+                &root.join(selected.filename()),
+                f64::from(buffer_config.sample_rate),
+            ),
+        };
         match prepared {
             Ok(engine) => {
+                self.ui.status.set_active_label(&engine);
                 self.engine = Some(engine);
                 self.sync_soft_algorithm();
                 self.sync_timbre();
@@ -1384,12 +1570,20 @@ impl Plugin for NordPiano {
                 // Sessions saved with an active layer must render both racks
                 // immediately, including faster-than-real-time offline bounces.
                 if self.rack_b_was_enabled {
-                    match selection::prepare_engine(
-                        &root.join(selected_b.filename()),
-                        f64::from(buffer_config.sample_rate),
-                    ) {
+                    let prepared_b = match catalog.target_for(selected_b) {
+                        Some(target) => selection::prepare_engine_target(
+                            target,
+                            f64::from(buffer_config.sample_rate),
+                        ),
+                        None => selection::prepare_engine(
+                            &root.join(selected_b.filename()),
+                            f64::from(buffer_config.sample_rate),
+                        ),
+                    };
+                    match prepared_b {
                         Ok(mut second) => {
                             configure_engine(&mut second, &self.params);
+                            self.ui_b.status.set_active_label(&second);
                             self.engine_b = Some(second);
                             self.ui_b
                                 .status
@@ -1432,91 +1626,7 @@ impl Plugin for NordPiano {
                 }
                 // Start workers only once. initialize() may be called again when
                 // host rate changes; the switch worker uses per-request rate.
-                let second_root = root.clone();
-                let pad_root = root.clone();
-                if let Some(receiver) = self.request_receiver.take() {
-                    let sender = self.loaded_sender.clone();
-                    let status = Arc::clone(&self.ui.status);
-                    if let Err(error) = std::thread::Builder::new()
-                        .name("nord-piano-loader".into())
-                        .spawn(move || {
-                            selection::loader_loop(receiver, sender, root, status);
-                        })
-                    {
-                        eprintln!("Nord PCM loader thread: {error}");
-                    }
-                }
-                if let Some(receiver) = self.request_receiver_b.take() {
-                    let sender = self.loaded_sender_b.clone();
-                    let status = Arc::clone(&self.ui_b.status);
-                    if let Err(error) = std::thread::Builder::new()
-                        .name("nord-piano-b-loader".into())
-                        .spawn(move || {
-                            selection::loader_loop(receiver, sender, second_root, status);
-                        })
-                    {
-                        eprintln!("Nord PCM Rack B loader thread: {error}");
-                    }
-                }
-                // Keep inactive B unloaded so opening legacy projects does not
-                // decode an unnecessary second 200 MB library in the background.
-                // The first ON or explicit B instrument choice requests loading.
-                if let Some(receiver) = self.retired_receiver.take() {
-                    let _ = std::thread::Builder::new()
-                        .name("nord-engine-retire".into())
-                        .spawn(move || {
-                            while let Ok(old) = receiver.recv() {
-                                drop(old);
-                            }
-                        });
-                }
-                if let Some(receiver) = self.pad_requests_receiver.take() {
-                    let sender = self.pad_loaded_sender.clone();
-                    let phase = Arc::clone(&self.pad_phase);
-                    let error = Arc::clone(&self.pad_error);
-                    let generation = Arc::clone(&self.pad_generation);
-                    let sample_root = pad_root;
-                    if let Err(spawn_error) = std::thread::Builder::new()
-                        .name("nord-pad-loader".into())
-                        .spawn(move || {
-                            while let Ok(request) = receiver.recv() {
-                                if generation.load(Ordering::Acquire) != request.generation {
-                                    continue;
-                                }
-                                let path = pad_file(&sample_root, request.kind);
-                                match PadEngine::load(&path, request.rate) {
-                                    Ok(engine) => {
-                                        if generation.load(Ordering::Acquire) == request.generation
-                                            && sender.send(PadLoaded { request, engine }).is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                    Err(message) => {
-                                        if generation.load(Ordering::Acquire) == request.generation
-                                        {
-                                            if let Ok(mut guard) = error.lock() {
-                                                *guard = message;
-                                            }
-                                            phase.store(PAD_FAILED, Ordering::Release);
-                                        }
-                                    }
-                                }
-                            }
-                        })
-                    {
-                        eprintln!("Nord PAD loader thread: {spawn_error}");
-                    }
-                }
-                if let Some(receiver) = self.pad_retired_receiver.take() {
-                    let _ = std::thread::Builder::new()
-                        .name("nord-pad-retire".into())
-                        .spawn(move || {
-                            while let Ok(engine) = receiver.recv() {
-                                drop(engine);
-                            }
-                        });
-                }
+                self.start_safe_mode_workers(root);
                 true
             }
             Err(error) => {
@@ -1525,7 +1635,8 @@ impl Plugin for NordPiano {
                     *message = error;
                 }
                 self.ui.status.phase.store(FAILED, Ordering::Release);
-                false
+                self.start_safe_mode_workers(root);
+                true
             }
         }
     }
@@ -1547,36 +1658,7 @@ impl Plugin for NordPiano {
         _aux: &mut AuxiliaryBuffers,
         context: &mut impl ProcessContext<Self>,
     ) -> ProcessStatus {
-        // Host automation or project restoration may change the persisted
-        // piano parameter without opening our GUI. This sends a Copy message
-        // through a bounded lock-free path; no file operations or decoding.
-        let desired = selected_piano(&self.params);
-        if desired as u8 != self.ui.status.requested.load(Ordering::Acquire) {
-            self.ui.request(desired);
-        }
-        let desired_b = selected_piano_b(&self.params);
-        let enabled_b = self.params.rack_b_enabled.value() != 0;
-        let phase_b = self.ui_b.status.phase.load(Ordering::Acquire);
-        if desired_b as u8 != self.ui_b.status.requested.load(Ordering::Acquire)
-            || (enabled_b
-                && self.engine_b.is_none()
-                && (phase_b == UNLOADED || (phase_b == FAILED && !self.rack_b_was_enabled)))
-        {
-            self.ui_b.request(desired_b);
-        }
-        // Change engines at block boundary only, discarding previous voices.
-        self.receive_ready_engine();
-        self.receive_ready_engine_b();
-        self.update_rack_b_enabled();
-        self.sync_pad();
-        // Host automation can change Timbre without reopening the GUI; this
-        // calls only the RT-safe mode setter, never audio decoding or file I/O.
-        self.sync_soft_algorithm();
-        self.sync_timbre();
-        self.sync_resonance();
-        self.sync_dynamic_compression();
-        self.sync_library_gain();
-        self.sync_long_sustain();
+        self.process_block_control();
         if buffer.is_empty() {
             self.process_event_flush(std::iter::from_fn(|| context.next_event()));
             return ProcessStatus::KeepAlive;
@@ -1605,7 +1687,7 @@ impl Plugin for NordPiano {
 impl ClapPlugin for NordPiano {
     const CLAP_ID: &'static str = "org.independent-pcm-research.nord-pcm";
     const CLAP_DESCRIPTION: Option<&'static str> =
-        Some("Experimental, unofficial NPNO piano sample playback");
+        Some("Open-source Rust DSP piano engine (SF2 / SFZ / NPNO)");
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
     const CLAP_FEATURES: &'static [ClapFeature] = &[
@@ -1622,7 +1704,13 @@ impl Vst3Plugin for NordPiano {
 }
 
 nih_export_clap!(NordPiano);
-nih_export_vst3!(NordPiano);
+
+mod vst3_export {
+    #![allow(semicolon_in_expressions_from_non_local_macros)]
+    use super::NordPiano;
+    use nih_plug::nih_export_vst3;
+    nih_export_vst3!(NordPiano);
+}
 
 #[cfg(test)]
 mod tests {
@@ -1751,8 +1839,10 @@ mod tests {
             return;
         };
         let path = std::fs::canonicalize(file).expect("NORD_TEST_NPNO must exist");
-        let mut plugin = NordPiano::default();
-        plugin.engine = Some(selection::prepare_engine(&path, 48_000.0).unwrap());
+        let mut plugin = NordPiano {
+            engine: Some(selection::prepare_engine(&path, 48_000.0).unwrap()),
+            ..Default::default()
+        };
         plugin.apply_action(MidiAction::NoteOn {
             note: 60,
             velocity: 100,
@@ -2017,13 +2107,12 @@ mod tests {
         let a_path = root.join(PianoKind::Ep8Nefertiti.filename());
         let b_path = root.join(PianoKind::Dx7FullTines.filename());
         let mut plugin = NordPiano::default();
-        let mut params = NordParams::default();
-        params.rack_b_enabled =
-            IntParam::new("Rack B Enabled", 1, IntRange::Linear { min: 0, max: 1 });
-        params.rack_a_level =
-            IntParam::new("Rack A Volume", 80, IntRange::Linear { min: 0, max: 100 });
-        params.rack_b_level =
-            IntParam::new("Rack B Volume", 65, IntRange::Linear { min: 0, max: 100 });
+        let params = NordParams {
+            rack_b_enabled: IntParam::new("Rack B Enabled", 1, IntRange::Linear { min: 0, max: 1 }),
+            rack_a_level: IntParam::new("Rack A Volume", 80, IntRange::Linear { min: 0, max: 100 }),
+            rack_b_level: IntParam::new("Rack B Volume", 65, IntRange::Linear { min: 0, max: 100 }),
+            ..Default::default()
+        };
         plugin.params = Arc::new(params);
         let mut a = selection::prepare_engine(&a_path, 48_000.0).unwrap();
         let mut b = selection::prepare_engine(&b_path, 48_000.0).unwrap();
@@ -2084,18 +2173,17 @@ mod tests {
         let piano_path = root.join(PianoKind::Ep8Nefertiti.filename());
         let pad_path = pad_file(&root, PadKind::Warm1);
         let mut plugin = NordPiano::default();
-        let mut params = NordParams::default();
-        params.pad_enabled =
-            IntParam::new("PAD Rack Enabled", 1, IntRange::Linear { min: 0, max: 1 });
-        params.rack_a_level =
-            IntParam::new("Rack A Volume", 80, IntRange::Linear { min: 0, max: 100 });
-        params.pad_low_note =
-            IntParam::new("PAD Lowest Note", 60, IntRange::Linear { min: 0, max: 127 });
-        params.pad_high_note = IntParam::new(
-            "PAD Highest Note",
-            72,
-            IntRange::Linear { min: 0, max: 127 },
-        );
+        let params = NordParams {
+            pad_enabled: IntParam::new("PAD Rack Enabled", 1, IntRange::Linear { min: 0, max: 1 }),
+            rack_a_level: IntParam::new("Rack A Volume", 80, IntRange::Linear { min: 0, max: 100 }),
+            pad_low_note: IntParam::new("PAD Lowest Note", 60, IntRange::Linear { min: 0, max: 127 }),
+            pad_high_note: IntParam::new(
+                "PAD Highest Note",
+                72,
+                IntRange::Linear { min: 0, max: 127 },
+            ),
+            ..Default::default()
+        };
         plugin.params = Arc::new(params);
         let mut piano = selection::prepare_engine(&piano_path, 48_000.0).unwrap();
         let mut expected_piano = selection::prepare_engine(&piano_path, 48_000.0).unwrap();
@@ -2189,14 +2277,15 @@ mod tests {
         assert_eq!(electric_from_kind(PianoKind::Dx7FullTines), 2);
         for acoustic in PianoKind::ALL.into_iter().take(6) {
             assert_eq!(electric_from_kind(acoustic), 0);
-            let mut params = NordParams::default();
-            params.piano = IntParam::new(
-                "Piano",
-                acoustic as i32,
-                IntRange::Linear { min: 0, max: 5 },
-            );
-            params.electric =
-                IntParam::new("Electric Piano", 0, IntRange::Linear { min: 0, max: 2 });
+            let mut params = NordParams {
+                piano: IntParam::new(
+                    "Piano",
+                    acoustic as i32,
+                    IntRange::Linear { min: 0, max: 5 },
+                ),
+                electric: IntParam::new("Electric Piano", 0, IntRange::Linear { min: 0, max: 2 }),
+                ..Default::default()
+            };
             assert_eq!(selected_piano(&params), acoustic);
             // Electric settings override, but do NOT overwrite the last saved
             // acoustic piano: selecting acoustic again preserves its ID.
@@ -2384,12 +2473,14 @@ mod tests {
         };
         let path = std::fs::canonicalize(file).expect("NORD_TEST_NPNO must exist");
         let mut plugin = NordPiano::default();
-        let mut restored = NordParams::default();
-        restored.sympathetic_resonance = FloatParam::new(
-            "Sympathetic Resonance",
-            saved_amount,
-            FloatRange::Linear { min: 0.0, max: 1.0 },
-        );
+        let restored = NordParams {
+            sympathetic_resonance: FloatParam::new(
+                "Sympathetic Resonance",
+                saved_amount,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            ),
+            ..Default::default()
+        };
         plugin.params = Arc::new(restored);
         plugin.engine = Some(selection::prepare_engine(&path, 48_000.0).unwrap());
         plugin.sync_resonance();
@@ -2425,13 +2516,15 @@ mod tests {
         let loaded_engine = selection::prepare_engine(&path, 48_000.0)
             .expect("preparing a new engine should succeed");
         let mut piano = NordPiano::default();
-        let mut params = NordParams::default();
-        params.timbre = IntParam::new("Piano Timbre", 3, IntRange::Linear { min: 0, max: 3 });
-        params.sympathetic_resonance = FloatParam::new(
-            "Sympathetic Resonance",
-            0.45,
-            FloatRange::Linear { min: 0.0, max: 1.0 },
-        );
+        let params = NordParams {
+            timbre: IntParam::new("Piano Timbre", 3, IntRange::Linear { min: 0, max: 3 }),
+            sympathetic_resonance: FloatParam::new(
+                "Sympathetic Resonance",
+                0.45,
+                FloatRange::Linear { min: 0.0, max: 1.0 },
+            ),
+            ..Default::default()
+        };
         piano.params = Arc::new(params);
 
         let generation = piano.ui.status.generation.fetch_add(1, Ordering::AcqRel) + 1;

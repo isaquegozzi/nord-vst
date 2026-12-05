@@ -147,25 +147,43 @@ impl FilterBank {
 }
 
 pub(crate) struct TimbreProcessor {
+    /// Precomputed biquad coefficient templates for Off/Soft/Mid/Bright so
+    /// switching modes in the RT callback needs zero trig/pow/allocations.
+    presets: [FilterBank; 4],
     current: FilterBank,
     previous: FilterBank,
     mode: PianoTimbre,
     fraction: f32,
     delta: f32,
-    sample_rate: f64,
 }
 
 impl TimbreProcessor {
+    #[inline]
+    fn mode_index(mode: PianoTimbre) -> usize {
+        match mode {
+            PianoTimbre::Off => 0,
+            PianoTimbre::Soft => 1,
+            PianoTimbre::Mid => 2,
+            PianoTimbre::Bright => 3,
+        }
+    }
+
     pub(crate) fn new(sample_rate: f64) -> Self {
         let sample_rate = sample_rate.max(8_000.0);
-        let dry = FilterBank::new(sample_rate, PianoTimbre::Off);
+        let presets = [
+            FilterBank::new(sample_rate, PianoTimbre::Off),
+            FilterBank::new(sample_rate, PianoTimbre::Soft),
+            FilterBank::new(sample_rate, PianoTimbre::Mid),
+            FilterBank::new(sample_rate, PianoTimbre::Bright),
+        ];
+        let dry = presets[0];
         Self {
+            presets,
             current: dry,
             previous: dry,
             mode: PianoTimbre::Off,
             fraction: 1.0,
             delta: (1.0 / (sample_rate as f32 * 0.030)).min(1.0),
-            sample_rate,
         }
     }
 
@@ -174,7 +192,7 @@ impl TimbreProcessor {
             return;
         }
         self.previous = self.current;
-        self.current = FilterBank::new(self.sample_rate, mode);
+        self.current = self.presets[Self::mode_index(mode)];
         self.mode = mode;
         self.fraction = 0.0;
     }

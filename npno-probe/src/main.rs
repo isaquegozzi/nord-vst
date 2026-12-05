@@ -21,10 +21,10 @@ fn read_piano(path: &str) -> Result<Piano, DynError> {
 
 fn print_peak_memory() {
     // A Linux-only diagnostic, harmlessly omitted on Windows.
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        if let Some(line) = status.lines().find(|line| line.starts_with("VmHWM:")) {
-            println!("PEAK_RESIDENT_MEMORY={}", line.trim());
-        }
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status")
+        && let Some(line) = status.lines().find(|line| line.starts_with("VmHWM:"))
+    {
+        println!("PEAK_RESIDENT_MEMORY={}", line.trim());
     }
 }
 

@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-proprietary-hygiene:
+    name: Sample & Hygiene Guard
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure no proprietary or binary sample assets are tracked
+        shell: bash
+        run: |
+          set -euo pipefail
+          bad=$(git ls-files '*.npno' '*.nsmp4' '*.sf2' '*.sfz' '*.wav' '*.flac' '*.dll' '*.so' '*.vst3' '*.clap')
+          if [[ -n "$bad" ]]; then
+            echo "ERROR: Forbidden binary/sample assets tracked in git:" >&2
+            echo "$bad" >&2
+            exit 1
+          fi
+          echo "OK: Repository contains zero tracked sample or binary assets."
+
+  linux-x64:
+    name: Linux x64 (Test, Clippy, Bundle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux audio and windowing build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libasound2-dev \
+            libjack-jackd2-dev \
+            libgl1-mesa-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxcb1-dev \
+            libxcb-dri2-0-dev \
+            libxcb-icccm4-dev \
+            libxcb-xfixes0-dev
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            nord-engine -> target
+            nord-vst3 -> target
+            npno-probe -> target
+
+      - name: Test and lint nord-engine (including zero-alloc RT proof)
+        working-directory: nord-engine
+        run: |
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test and lint npno-probe
+        working-directory: npno-probe
+        run: |
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test and lint nord-vst3 (lib, standalone, zero-alloc RT proof)
+        working-directory: nord-vst3
+        run: |
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --features standalone --all-targets -- -D warnings
+
+      - name: Build Linux x64 VST3, CLAP, and Standalone
+        working-directory: nord-vst3
+        run: |
+          cargo xtask bundle nord-vst3 --release
+          cargo build --locked --release --features standalone --bin nord-standalone
+          test -d target/bundled/nord-vst3.vst3
+          test -f target/bundled/nord-vst3.clap
+          test -x target/release/nord-standalone
+
+  windows-x64:
+    name: Windows x64 (Test, Clippy, Bundle)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable MSVC toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            nord-engine -> target
+            nord-vst3 -> target
+            npno-probe -> target
+
+      - name: Test and lint nord-engine (including zero-alloc RT proof)
+        working-directory: nord-engine
+        run: |
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test and lint npno-probe
+        working-directory: npno-probe
+        run: |
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test and lint nord-vst3 (lib, standalone, zero-alloc RT proof)
+        working-directory: nord-vst3
+        run: |
+          cargo test --locked
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --features standalone --all-targets -- -D warnings
+
+      - name: Build Windows x64 VST3, CLAP, and Standalone
+        working-directory: nord-vst3
+        run: |
+          cargo xtask bundle nord-vst3 --release
+          cargo build --locked --release --features standalone --bin nord-standalone
+          if (-not (Test-Path -LiteralPath 'target/bundled/nord-vst3.vst3/Contents/x86_64-win/nord-vst3.vst3' -PathType Leaf)) {
+            throw 'Missing Windows VST3 binary'
+          }
+          if (-not (Test-Path -LiteralPath 'target/bundled/nord-vst3.clap' -PathType Leaf)) {
+            throw 'Missing Windows CLAP binary'
+          }
+          if (-not (Test-Path -LiteralPath 'target/release/nord-standalone.exe' -PathType Leaf)) {
+            throw 'Missing Windows standalone binary'
+          }

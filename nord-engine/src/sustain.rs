@@ -13,7 +13,7 @@
 use crate::Sample;
 
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct SustainLoop {
+pub struct SustainLoop {
     pub start: usize,
     pub end: usize,
     pub fade: usize,
@@ -25,10 +25,26 @@ pub(crate) struct SustainLoop {
 
 impl SustainLoop {
     pub(crate) fn analyze(sample: &Sample, sample_rate: u32, source_is_mono: bool) -> Option<Self> {
-        if sample.bank == nord_format::formats::npno::Bank::Release {
+        if sample.bank == nord_format::formats::npno::Bank::Release || sample.pcm.len() < 2 {
             return None;
         }
-        let n = sample.frames();
+        Self::analyze_slices(
+            &sample.pcm[0],
+            &sample.pcm[1],
+            sample.root,
+            sample_rate,
+            source_is_mono,
+        )
+    }
+
+    pub(crate) fn analyze_slices(
+        left: &[i16],
+        right: &[i16],
+        root: u8,
+        sample_rate: u32,
+        source_is_mono: bool,
+    ) -> Option<Self> {
+        let n = left.len().min(right.len());
         let rate = f64::from(sample_rate);
         // Reconstruct the genuine recorded attack and natural decay first.
         // A stroke shorter than ~1.3s has too little stable tail material.
@@ -42,7 +58,7 @@ impl SustainLoop {
         // Use the nominal recording root frequency to seed phase-aligned
         // starts. Piano inharmonicity/stretch and detuning are accommodated
         // by a small local search using both PCM channels.
-        let hz = 440.0 * 2.0_f64.powf((sample.root as f64 - 69.0) / 12.0);
+        let hz = 440.0 * 2.0_f64.powf((root as f64 - 69.0) / 12.0);
         let period = rate / hz;
         // Longer acoustic windows reduce the characteristic flutter and
         // texture freezing of very short repeating loops. Mono electric
@@ -85,7 +101,7 @@ impl SustainLoop {
                     let mut first_energy = 0.0_f64;
                     let mut second_energy = 0.0_f64;
                     for index in (0..fade).step_by(measurement_stride) {
-                        for lane in &sample.pcm {
+                        for lane in [left, right] {
                             let a = f64::from(lane[end - fade + index]);
                             let b = f64::from(lane[start + index]);
                             dot += a * b;

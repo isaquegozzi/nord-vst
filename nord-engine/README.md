@@ -1,4 +1,15 @@
-# Nord PCM Engine — etapa de fidelidade
+# Nord PCM Engine
+
+## Abstração `SampleBank` e suporte aberto a SoundFont (`.sf2`) e SFZ (`.sfz`)
+
+O motor `nord-engine` agora expõe a trait [`SampleBank`](src/bank.rs) para desacoplar o pipeline DSP em tempo real do formato de origem das amostras:
+
+- **SoundFont 2 (`.sf2` — `Sf2Bank`):** parser nativo em Rust puro (sem dependências externas nem `unsafe`), com suporte a listagem e seleção de presets (`NORD_SF2_PRESET`), pareamento estéreo automático L/R, camadas de velocity, pan/atenuação/afinação, loops nativos com decay/release e suporte a *Acoustic Sample Soft* em pianos multi-velocity.
+- **SFZ (`.sfz` — `SfzBank`):** parser em Rust puro com `<control>` (`default_path`, `note_offset`), herança `<global>`/`<master>`/`<group>`/`<region>`, `#define`, `#include` relativo seguro, nomes de notas MIDI (`c4`, `F#3`, `eb2`), caminhos com espaços, WAV 8/16/24/32-bit PCM & float32 via `hound`, e `trigger=release` mapeado diretamente para o banco de soltura de teclas.
+- **NPNO (`.npno` — `Instrument`):** implementa `SampleBank` mantendo compatibilidade 100% preservada com `Engine::new(Arc<Instrument>, rate)` e todos os binários de auditoria.
+- **Prova automatizada de zero alocações no thread de áudio (`tests/rt_no_alloc.rs`):** usa um `#[global_allocator]` instrumentado para comprovar **0 alocações, 0 desalocações e 0 realocações** durante a renderização, troca de timbre, pedais CC64/66/67 e sobrecarga de polifonia, além de testes reproduzíveis de precisão de afinação do resampler sinc e resposta espectral Goertzel dos timbres com sinais sintéticos.
+
+---
 
 ## Soft mais equilibrado e ressonância modal conservadora
 

@@ -11,13 +11,22 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+pub mod bank;
+pub mod sf2;
+pub mod sfz;
 mod timbre;
+pub use bank::{
+    BankFormat, BankInfo, SampleBank, SampleMetadata, SampleRole, StereoPcm, VoiceSelection,
+    load_bank, load_bank_with_sf2_preset,
+};
+pub use sf2::{Sf2Bank, Sf2PresetInfo};
+pub use sfz::SfzBank;
 pub use timbre::PianoTimbre;
 use timbre::TimbreProcessor;
 mod resonance;
 use resonance::SympatheticResonance;
 mod sustain;
-use sustain::SustainLoop;
+pub use sustain::SustainLoop;
 
 pub type EngineResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -104,20 +113,10 @@ impl Sample {
     }
 
     fn measure_onset_rms(pcm: &[Vec<i16>], rate: u32) -> f32 {
-        let frames = pcm[0]
-            .len()
-            .min(pcm[1].len())
-            .min((f64::from(rate) * 0.18) as usize);
-        if frames == 0 {
+        if pcm.len() < 2 {
             return 0.0;
         }
-        let mut energy = 0.0_f64;
-        for index in 0..frames {
-            let left = f64::from(pcm[0][index]) / 32768.0;
-            let right = f64::from(pcm[1][index]) / 32768.0;
-            energy += left * left + right * right;
-        }
-        (energy / (2 * frames) as f64).sqrt() as f32
+        bank::measure_onset_rms_slices(&pcm[0], &pcm[1], rate)
     }
 
     /// Relative treble/body power of the recorded strike.
@@ -127,65 +126,10 @@ impl Sample {
     /// Computed once at library import and never within the audio callback.
     /// It is a similarity heuristic, not an extracted Nord DSP curve.
     fn onset_treble_ratio(&self, rate: u32) -> f32 {
-        const N: usize = 4096;
-        if self.frames() < N + 250 || self.bank == Bank::Release {
+        if self.bank == Bank::Release || self.pcm.len() < 2 {
             return 0.0;
         }
-        let mut treble = 0.0;
-        let mut body = 0.0;
-        let mut spectrum = vec![[0.0_f64; 2]; N]; // offline only
-        for channel in &self.pcm {
-            for (index, complex) in spectrum.iter_mut().enumerate() {
-                let window =
-                    0.5 - 0.5 * (std::f64::consts::TAU * index as f64 / (N - 1) as f64).cos();
-                *complex = [f64::from(channel[index + 250]) * window, 0.0];
-            }
-            // Radix-2 decimation-in-time FFT (in-place). The original PCM is
-            // read-only and the resulting bins are used exclusively for
-            // relative attack-color estimation, never directly for audio.
-            let mut reversed = 0;
-            for i in 1..N {
-                let mut bit = N >> 1;
-                while reversed & bit != 0 {
-                    reversed ^= bit;
-                    bit >>= 1;
-                }
-                reversed ^= bit;
-                if i < reversed {
-                    spectrum.swap(i, reversed);
-                }
-            }
-            let mut length = 2;
-            while length <= N {
-                let (sin, cos) = (-std::f64::consts::TAU / length as f64).sin_cos();
-                for start in (0..N).step_by(length) {
-                    let (mut re, mut im) = (1.0, 0.0);
-                    for offset in 0..length / 2 {
-                        let j = start + offset;
-                        let k = j + length / 2;
-                        let transformed = [
-                            spectrum[k][0] * re - spectrum[k][1] * im,
-                            spectrum[k][0] * im + spectrum[k][1] * re,
-                        ];
-                        let original = spectrum[j];
-                        spectrum[j] = [original[0] + transformed[0], original[1] + transformed[1]];
-                        spectrum[k] = [original[0] - transformed[0], original[1] - transformed[1]];
-                        (re, im) = (re * cos - im * sin, re * sin + im * cos);
-                    }
-                }
-                length *= 2;
-            }
-            for (bin, complex) in spectrum.iter().enumerate().take(N / 2).skip(1) {
-                let frequency = bin as f64 * rate as f64 / N as f64;
-                let power = complex[0] * complex[0] + complex[1] * complex[1];
-                if frequency > 2_500.0 {
-                    treble += power;
-                } else if frequency >= 80.0 {
-                    body += power;
-                }
-            }
-        }
-        (treble / body.max(1e-10)) as f32
+        bank::measure_onset_treble_ratio_slices(&self.pcm[0], &self.pcm[1], rate)
     }
 }
 
@@ -432,11 +376,135 @@ impl Instrument {
     }
 }
 
+impl SampleBank for Instrument {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn variant(&self) -> &str {
+        &self.variant
+    }
+
+    fn format(&self) -> BankFormat {
+        BankFormat::Npno
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    fn damper_top(&self) -> u8 {
+        self.damper_top
+    }
+
+    fn global_gain_db(&self) -> f32 {
+        f32::from(self.global_gain_raw) / 10.0
+    }
+
+    fn has_acoustic_resonance(&self) -> bool {
+        self.has_acoustic_resonance
+    }
+
+    fn sample_count(&self) -> usize {
+        self.samples.len()
+    }
+
+    fn has_role(&self, key: u8, role: SampleRole) -> bool {
+        key <= 127 && !self.lookup[usize::from(key)][role as usize].is_empty()
+    }
+
+    fn select_voices(
+        &self,
+        key: u8,
+        velocity: u8,
+        role: SampleRole,
+        mode: VelocityMode,
+        acoustic_soft: bool,
+        out: &mut [VoiceSelection],
+    ) -> usize {
+        if out.is_empty() {
+            return 0;
+        }
+        let bank = Bank::from(role);
+        if acoustic_soft && role != SampleRole::Release {
+            if let Some(choice) = self.choose_acoustic_soft(key, velocity, bank, mode) {
+                out[0] = VoiceSelection {
+                    sample_index: choice.sample_index,
+                    soft_shelf_db: choice.residual_shelf_db,
+                };
+                return 1;
+            }
+            return 0;
+        }
+        if let Some(sample_index) = self.choose(key, velocity, bank, mode) {
+            out[0] = VoiceSelection {
+                sample_index,
+                soft_shelf_db: 0.0,
+            };
+            1
+        } else {
+            0
+        }
+    }
+
+    fn sample_pcm(&self, sample_index: usize) -> Option<StereoPcm<'_>> {
+        let sample = self.samples.get(sample_index)?;
+        if sample.pcm.len() < 2 {
+            return None;
+        }
+        Some(StereoPcm {
+            left: &sample.pcm[0],
+            right: &sample.pcm[1],
+        })
+    }
+
+    fn sample_metadata(&self, sample_index: usize, key: u8) -> Option<SampleMetadata> {
+        let sample = self.samples.get(sample_index)?;
+        let fine = self
+            .fine_tune_units
+            .get(usize::from(key))
+            .copied()
+            .unwrap_or(0);
+        Some(SampleMetadata {
+            root: sample.root,
+            sample_rate: self.sample_rate,
+            tune_cents: f64::from(fine) * 0.7,
+            gain: 1.0,
+            pan: [1.0, 1.0],
+            onset_rms: sample.onset_rms,
+            native_loop: None,
+            decay_db_per_sec: 0.0,
+            release_seconds: None,
+        })
+    }
+
+    fn sustain_loop(&self, sample_index: usize) -> Option<SustainLoop> {
+        self.sustain_loops.get(sample_index).copied().flatten()
+    }
+
+    fn preview_acoustic_soft(
+        &self,
+        key: u8,
+        velocity: u8,
+        mode: VelocityMode,
+    ) -> Option<AcousticSoftAudit> {
+        let original = self.choose(key, velocity, Bank::Attack, mode)?;
+        let choice = self.choose_acoustic_soft(key, velocity, Bank::Attack, mode)?;
+        Some(AcousticSoftAudit {
+            original_layer: self.samples[original].layer,
+            selected_layer: self.samples[choice.sample_index].layer,
+            layer_steps: choice.layer_steps,
+            estimated_recording_cut_db: choice.estimated_cut_db,
+            residual_shelf_db: Engine::quantized_soft_shelf_db(choice.residual_shelf_db),
+        })
+    }
+}
+
 // The layer-ratio estimator is deliberately coarse; aiming above 5 dB
 // leaves enough margin for a perceptually distinct yet gently filtered Soft
 // on bright C/E notes after the source is replayed through the resampler.
-const SOFT_TARGET_CUT_DB: f32 = 6.5;
-const SOFT_MAX_SHELF_DB: f32 = 5.0;
+pub(crate) const SOFT_TARGET_CUT_DB: f32 = 6.5;
+pub(crate) const SOFT_MAX_SHELF_DB: f32 = 5.0;
 const SOFT_SHELF_STEP_DB: f32 = 0.25;
 const SOFT_SHELF_STEPS: usize = (SOFT_MAX_SHELF_DB / SOFT_SHELF_STEP_DB) as usize + 1;
 
@@ -568,7 +636,7 @@ impl SincTable {
             for phase in 0..PHASES {
                 let frac = phase as f64 / PHASES as f64;
                 let mut sum = 0.0f64;
-                for tap in 0..TAPS {
+                for (tap, slot) in table[phase].iter_mut().enumerate() {
                     let x = (tap as f64 - (TAPS / 2 - 1) as f64) - frac;
                     let t = tap as f64 / (TAPS - 1) as f64;
                     let window = 0.42 - 0.5 * (std::f64::consts::TAU * t).cos()
@@ -579,7 +647,7 @@ impl SincTable {
                         (std::f64::consts::PI * cutoff * x).sin() / (std::f64::consts::PI * x)
                     };
                     let value = window * sinc;
-                    table[phase][tap] = value as f32;
+                    *slot = value as f32;
                     sum += value;
                 }
                 for v in &mut table[phase] {
@@ -591,8 +659,25 @@ impl SincTable {
         Self { values }
     }
 
+    #[cfg(test)]
     fn read(&self, sample: &Sample, position: f64, step: f64) -> [f32; 2] {
-        if sample.frames() == 0 {
+        if sample.pcm.len() < 2 {
+            return [0.0; 2];
+        }
+        self.read_pcm(
+            StereoPcm {
+                left: &sample.pcm[0],
+                right: &sample.pcm[1],
+            },
+            position,
+            step,
+        )
+    }
+
+    #[inline]
+    fn read_pcm(&self, pcm: StereoPcm<'_>, position: f64, step: f64) -> [f32; 2] {
+        let frames = pcm.frames();
+        if frames == 0 {
             return [0.0; 2];
         }
         let integer = position.floor() as i64;
@@ -614,12 +699,12 @@ impl SincTable {
             let weight = low_weights[tap] + (high_weights[tap] - low_weights[tap]) * blend;
             let offset = integer + tap as i64 - (TAPS / 2 - 1) as i64;
             // Zeros before the recording, no mirroring of the transient onset.
-            if offset < 0 || offset as usize >= sample.frames() {
+            if offset < 0 || offset as usize >= frames {
                 continue;
             }
-            for (channel, dest) in out.iter_mut().enumerate() {
-                *dest += (sample.pcm[channel][offset as usize] as f32 / 32768.0) * weight;
-            }
+            let idx = offset as usize;
+            out[0] += (pcm.left[idx] as f32 / 32768.0) * weight;
+            out[1] += (pcm.right[idx] as f32 / 32768.0) * weight;
         }
         out
     }
@@ -638,6 +723,8 @@ struct Voice {
     is_release_sample: bool,
     velocity: u8,
     velocity_gain: f32,
+    region_gain: f32,
+    pan: [f32; 2],
     /// 0 bypasses the filter exactly; nonzero indexes the precomputed gentle
     /// acoustic Soft residual. Fixed when this note starts, not at each frame.
     soft_shelf_step: u8,
@@ -646,6 +733,12 @@ struct Voice {
     fade_total: u32,
     fade_remaining: u32,
     fade_start: f32,
+    /// Optional native loop points from SF2/SFZ regions (start, end).
+    native_loop: Option<(usize, usize)>,
+    native_loop_fade: usize,
+    loop_decay_per_frame: f32,
+    /// Optional explicit release duration in seconds (SF2/SFZ).
+    release_seconds: Option<f32>,
     /// New note-only optional PCM extension (never for release strokes).
     sustain_mode: u8,
     loop_gain: f32,
@@ -654,9 +747,9 @@ struct Voice {
 }
 
 pub struct Engine {
-    instrument: Arc<Instrument>,
-    /// Header gain (signed tenths of a dB) from the NPNO library. The format
-    /// parser documents this control as verified on Nord hardware.
+    bank: Arc<dyn SampleBank>,
+    /// Header gain (dB) from the loaded sample library. For NPNO banks this
+    /// comes from the hardware-verified header; SF2/SFZ banks default to 0 dB.
     library_gain: f32,
     apply_library_gain: bool,
     output_rate: f64,
@@ -731,10 +824,16 @@ impl Engine {
     }
 
     pub fn new(instrument: Arc<Instrument>, sample_rate: f64) -> Self {
-        let library_gain = 10.0_f32.powf(f32::from(instrument.global_gain_raw) / 200.0);
+        Self::from_bank(instrument, sample_rate)
+    }
+
+    /// Construct an engine backed by any [`SampleBank`] implementation
+    /// (`.npno`, `.sf2`, `.sfz`, or synthetic test banks).
+    pub fn from_bank(bank: Arc<dyn SampleBank>, sample_rate: f64) -> Self {
+        let library_gain = 10.0_f32.powf(bank.global_gain_db() / 20.0);
         let output_rate = sample_rate.max(8_000.0);
         Self {
-            instrument,
+            bank,
             library_gain,
             apply_library_gain: true,
             output_rate,
@@ -763,13 +862,18 @@ impl Engine {
         }
     }
 
+    /// Read-only access to the underlying [`SampleBank`].
+    pub fn bank(&self) -> &dyn SampleBank {
+        self.bank.as_ref()
+    }
+
     pub fn active_voices(&self) -> usize {
         self.voices.len()
     }
 
-    /// The NPNO library's own signed gain, ahead of the user's Master Gain.
+    /// The library's own signed gain in dB, ahead of the user's Master Gain.
     pub fn library_gain_db(&self) -> f32 {
-        f32::from(self.instrument.global_gain_raw) / 10.0
+        self.bank.global_gain_db()
     }
 
     /// Toggle the verified NPNO header gain. Disabling this reverts to the
@@ -803,19 +907,26 @@ impl Engine {
     }
 
     pub fn analyzed_sustain_loops(&self) -> usize {
-        self.instrument
-            .sustain_loops
-            .iter()
-            .filter(|plan| plan.is_some())
-            .count()
+        self.bank.analyzed_sustain_loop_count()
     }
 
     /// Diagnostic quality of the analyzed tail for this key/velocity.
     /// None means the conservative analyzer kept the original finite stroke.
     pub fn sustain_loop_quality(&self, key: u8, velocity: u8) -> Option<f32> {
-        self.instrument
-            .choose(key, velocity, Bank::Attack, self.velocity_mode)
-            .and_then(|index| self.instrument.sustain_loops[index])
+        let mut selection = [VoiceSelection::default(); 1];
+        let count = self.bank.select_voices(
+            key,
+            velocity,
+            SampleRole::Attack,
+            self.velocity_mode,
+            false,
+            &mut selection,
+        );
+        if count == 0 {
+            return None;
+        }
+        self.bank
+            .sustain_loop(selection[0].sample_index)
             .map(|plan| plan.quality)
     }
 
@@ -851,22 +962,8 @@ impl Engine {
     /// A/B diagnostics are read-only and report *estimated* spectral cuts,
     /// not firmware measurements. No samples are decoded in the audio thread.
     pub fn preview_acoustic_soft(&self, key: u8, velocity: u8) -> Option<AcousticSoftAudit> {
-        let original = self
-            .instrument
-            .choose(key, velocity, Bank::Attack, self.velocity_mode)?;
-        let choice = self.instrument.choose_acoustic_soft(
-            key,
-            velocity,
-            Bank::Attack,
-            self.velocity_mode,
-        )?;
-        Some(AcousticSoftAudit {
-            original_layer: self.instrument.samples[original].layer,
-            selected_layer: self.instrument.samples[choice.sample_index].layer,
-            layer_steps: choice.layer_steps,
-            estimated_recording_cut_db: choice.estimated_cut_db,
-            residual_shelf_db: Self::quantized_soft_shelf_db(choice.residual_shelf_db),
-        })
+        self.bank
+            .preview_acoustic_soft(key, velocity, self.velocity_mode)
     }
 
     fn soft_shelf_step(cut_db: f32) -> u8 {
@@ -882,7 +979,7 @@ impl Engine {
     fn sample_soft_active(&self) -> bool {
         self.timbre_mode == PianoTimbre::Soft
             && self.acoustic_sample_soft
-            && self.instrument.has_acoustic_resonance
+            && self.bank.supports_sample_soft()
             && !self.audition_raw_pcm
     }
 
@@ -909,33 +1006,53 @@ impl Engine {
         self.resonance.amount()
     }
 
-    fn spawn(&mut self, key: u8, velocity: u8, bank: Bank, release: bool, release_gain: f32) {
-        let (selection, soft_shelf_step) = if !release && self.sample_soft_active() {
-            let choice =
-                self.instrument
-                    .choose_acoustic_soft(key, velocity, bank, self.velocity_mode);
-            (
-                choice.map(|choice| choice.sample_index),
-                choice.map_or(0, |choice| Self::soft_shelf_step(choice.residual_shelf_db)),
-            )
-        } else {
-            (
-                self.instrument
-                    .choose(key, velocity, bank, self.velocity_mode),
-                0,
-            )
-        };
-        let Some(sample_index) = selection else {
+    fn spawn(&mut self, key: u8, velocity: u8, role: SampleRole, release: bool, release_gain: f32) {
+        let mut selections = [VoiceSelection::default(); bank::MAX_STRIKE_VOICES];
+        let count = self.bank.select_voices(
+            key,
+            velocity,
+            role,
+            self.velocity_mode,
+            !release && self.sample_soft_active(),
+            &mut selections,
+        );
+        if count == 0 {
+            return;
+        }
+        for &selection in &selections[..count] {
+            self.spawn_selected(key, velocity, selection, release, release_gain);
+        }
+    }
+
+    fn spawn_selected(
+        &mut self,
+        key: u8,
+        velocity: u8,
+        selection: VoiceSelection,
+        release: bool,
+        release_gain: f32,
+    ) {
+        let sample_index = selection.sample_index;
+        let Some(pcm_view) = self.bank.sample_pcm(sample_index) else {
             return;
         };
-        let sample = &self.instrument.samples[sample_index];
-        let correction_cents = self.instrument.fine_tune_units[key as usize] as f64 * 0.7;
-        let note_diff = f64::from(key) - f64::from(sample.root);
-        let pitch = 2.0f64.powf((note_diff * 100.0 + correction_cents) / 1200.0);
+        if pcm_view.frames() == 0 {
+            return;
+        }
+        let Some(meta) = self.bank.sample_metadata(sample_index, key) else {
+            return;
+        };
+        let soft_shelf_step = if !release && selection.soft_shelf_db > 0.0 {
+            Self::soft_shelf_step(selection.soft_shelf_db)
+        } else {
+            0
+        };
+        let note_diff = f64::from(key) - f64::from(meta.root);
+        let pitch = 2.0f64.powf((note_diff * 100.0 + meta.tune_cents) / 1200.0);
         let step = if self.audition_raw_pcm {
             1.0
         } else {
-            self.instrument.sample_rate as f64 * pitch / self.output_rate
+            f64::from(meta.sample_rate) * pitch / self.output_rate
         };
         let playing = self.voices.iter().filter(|v| v.fade_total == 0).count();
         if playing >= MAX_NORMAL_VOICES {
@@ -967,7 +1084,7 @@ impl Engine {
         }
         if self.voices.len() == self.voices.capacity() {
             // Extreme MIDI bursts can consume all spare fade-out slots within
-            // one 9ms window. Discard the quietest retiring voice first.
+            // one 9ms window. Discard the quietest retiring voice in O(1).
             let steal = self
                 .voices
                 .iter()
@@ -989,8 +1106,22 @@ impl Engine {
                 })
                 .map(|(i, _)| i)
                 .unwrap_or(0);
-            self.voices.remove(steal);
+            self.voices.swap_remove(steal);
         }
+        let native_loop = if release {
+            None
+        } else {
+            meta.native_loop
+                .filter(|&(ls, le)| le <= pcm_view.frames() && le > ls + 32)
+        };
+        let native_loop_fade = native_loop.map_or(0, |(ls, le)| {
+            ((meta.sample_rate as usize * 15) / 1_000).min((le - ls) / 4)
+        });
+        let loop_decay_per_frame = if native_loop.is_some() && meta.decay_db_per_sec > 0.0 {
+            10.0_f32.powf(-meta.decay_db_per_sec / (20.0 * self.output_rate as f32))
+        } else {
+            1.0
+        };
         self.voices.push(Voice {
             key,
             sample_index,
@@ -1008,12 +1139,18 @@ impl Engine {
             } else {
                 self.note_gain(velocity)
             },
+            region_gain: meta.gain,
+            pan: meta.pan,
             soft_shelf_step,
             soft_shelf_state: SoftShelfState::default(),
             elapsed_frames: 0,
             fade_total: 0,
             fade_remaining: 0,
             fade_start: 1.0,
+            native_loop,
+            native_loop_fade,
+            loop_decay_per_frame,
+            release_seconds: meta.release_seconds,
             sustain_mode: if release { 0 } else { self.long_sustain_mode },
             loop_gain: 1.0,
             extension_gain: 1.0,
@@ -1031,7 +1168,7 @@ impl Engine {
         }
         // Do not remove a sounding previous note sample at a non-zero point.
         // The short overlap suppresses sharp discontinuities without applying
-        // any timbral EQ or compression to the NPNO material.
+        // any timbral EQ or compression to the sample material.
         let fade_frames = self.frames_for_ms(RETRIGGER_DAMP_MS);
         let attack_frames = self.frames_for_ms(NOTE_ATTACK_MS);
         let release_attack_frames = self.frames_for_ms(RELEASE_ATTACK_MS);
@@ -1057,14 +1194,12 @@ impl Engine {
         } else {
             velocity
         };
-        let bank = if self.sustain_down
-            && !self.instrument.lookup[key as usize][Bank::Resonance as usize].is_empty()
-        {
-            Bank::Resonance
+        let role = if self.sustain_down && self.bank.has_role(key, SampleRole::Resonance) {
+            SampleRole::Resonance
         } else {
-            Bank::Attack
+            SampleRole::Attack
         };
-        self.spawn(key, velocity, bank, false, 1.0);
+        self.spawn(key, velocity, role, false, 1.0);
     }
 
     pub fn note_off(&mut self, key: u8) {
@@ -1077,7 +1212,7 @@ impl Engine {
             }
         }
         self.resonance.note_off(key);
-        if !self.sustain_down && key <= self.instrument.damper_top {
+        if !self.sustain_down && key <= self.bank.damper_top() {
             self.release_key(key);
         }
     }
@@ -1121,12 +1256,26 @@ impl Engine {
             .max_by_key(|voice| voice.velocity)
             .copied();
         if let Some(parent) = parent {
-            let release_sample =
-                self.instrument
-                    .choose(key, parent.velocity, Bank::Release, self.velocity_mode);
-            let parent_level = self.instrument.samples[parent.sample_index].onset_rms;
-            let release_level =
-                release_sample.map_or(0.0, |index| self.instrument.samples[index].onset_rms);
+            let mut release_sel = [VoiceSelection::default(); 1];
+            let has_release = self.bank.select_voices(
+                key,
+                parent.velocity,
+                SampleRole::Release,
+                self.velocity_mode,
+                false,
+                &mut release_sel,
+            ) > 0;
+            let parent_level = self
+                .bank
+                .sample_metadata(parent.sample_index, key)
+                .map_or(0.0, |meta| meta.onset_rms);
+            let release_level = if has_release {
+                self.bank
+                    .sample_metadata(release_sel[0].sample_index, key)
+                    .map_or(0.0, |meta| meta.onset_rms)
+            } else {
+                0.0
+            };
             // Key-off PCM may have a *higher* recorded peak than the note it
             // ends. Normalize its initial average energy relative to the
             // chosen attack, avoiding artificial jumps across piano banks.
@@ -1158,9 +1307,14 @@ impl Engine {
 
             // Partial damper: shorter than sustained notes, longer than the
             // fully closed damper. The endpoint at CC64=0 retains the exact
-            // proven 24ms damping; this approximation only acts on 1..63.
+            // proven 24ms damping for NPNO; SF2/SFZ regions with an explicit
+            // envelope release (and no separate release sample) honor that time.
             let half = (self.sustain_position.min(63) as f64 / 63.0).powi(2);
-            let fade_frames = self.frames_for_ms(NOTE_DAMP_MS + 340.0 * half);
+            let base_damp_ms = match parent.release_seconds {
+                Some(seconds) if !has_release => f64::from(seconds) * 1000.0,
+                _ => NOTE_DAMP_MS,
+            };
+            let fade_frames = self.frames_for_ms(base_damp_ms + 340.0 * half);
             let attack_frames = self.frames_for_ms(NOTE_ATTACK_MS);
             for voice in &mut self.voices {
                 if voice.key == key
@@ -1171,11 +1325,11 @@ impl Engine {
                     Self::fade_voice(voice, fade_frames, attack_frames);
                 }
             }
-            if release_sample.is_some() {
+            if has_release {
                 self.spawn(
                     key,
                     parent.velocity,
-                    Bank::Release,
+                    SampleRole::Release,
                     true,
                     if self.audition_raw_pcm { 1.0 } else { gain },
                 );
@@ -1202,11 +1356,12 @@ impl Engine {
         if !down {
             // Bounded fixed-size stack array; no heap allocations in RT path.
             let mut keys = [false; 128];
+            let damper_top = self.bank.damper_top();
             for voice in &self.voices {
                 if !voice.held
                     && !voice.sostenuto_held
                     && !voice.is_release_sample
-                    && voice.key <= self.instrument.damper_top
+                    && voice.key <= damper_top
                 {
                     keys[voice.key as usize] = true;
                 }
@@ -1278,37 +1433,65 @@ impl Engine {
         let tail_frames = self.frames_for_ms(SAMPLE_END_MS);
         for read in 0..self.voices.len() {
             let mut voice = self.voices[read];
-            let sample = &self.instrument.samples[voice.sample_index];
-            let looping = if voice.sustain_mode != 0 && !self.audition_raw_pcm {
-                self.instrument.sustain_loops[voice.sample_index]
+            let Some(pcm_view) = self.bank.sample_pcm(voice.sample_index) else {
+                continue;
+            };
+            let sample_frames = pcm_view.frames();
+            if sample_frames == 0 {
+                continue;
+            }
+            let native_loop = if !self.audition_raw_pcm {
+                voice.native_loop
             } else {
                 None
             };
+            let looping = if native_loop.is_none()
+                && voice.sustain_mode != 0
+                && !self.audition_raw_pcm
+            {
+                self.bank
+                    .sustain_loop(voice.sample_index)
+                    .filter(|plan| plan.end <= sample_frames && plan.end > plan.start + plan.fade)
+            } else {
+                None
+            };
+            if let Some((ls, le)) = native_loop {
+                let fade = voice.native_loop_fade;
+                if le > ls + fade && voice.position >= le as f64 {
+                    let length = (le - ls - fade) as f64;
+                    let overshoot = voice.position - le as f64;
+                    voice.position = (ls + fade) as f64 + overshoot.rem_euclid(length);
+                }
+                if voice.loop_decay_per_frame < 1.0 {
+                    voice.extension_gain *= voice.loop_decay_per_frame;
+                }
+            }
             // Wrap to the END of the alternate crossfade window: the preceding
             // frame already blended it up to 100%. Carry all overshoot for
             // different host sample rates and pitch ratios.
-            if let Some(plan) = looping {
-                if voice.position >= plan.end as f64 {
-                    let length = (plan.end - plan.start - plan.fade) as f64;
-                    let overshoot = voice.position - plan.end as f64;
-                    let wraps = (overshoot / length).floor() as i32 + 1;
-                    voice.position =
-                        plan.start as f64 + plan.fade as f64 + overshoot.rem_euclid(length);
-                    voice.loop_gain *= plan.next_gain.powi(wraps);
-                    // A fresh native recording often ends before a piano's
-                    // true acoustic tail. Extend with a slow independent
-                    // exponential falloff, even when the loop candidate's
-                    // local RMS is almost level (otherwise it can drone).
-                    voice.extension_frames = voice.extension_frames.max(1);
-                }
+            if let Some(plan) = looping
+                && voice.position >= plan.end as f64
+            {
+                let length = (plan.end - plan.start - plan.fade) as f64;
+                let overshoot = voice.position - plan.end as f64;
+                let wraps = (overshoot / length).floor() as i32 + 1;
+                voice.position =
+                    plan.start as f64 + plan.fade as f64 + overshoot.rem_euclid(length);
+                voice.loop_gain *= plan.next_gain.powi(wraps);
+                // A fresh native recording often ends before a piano's
+                // true acoustic tail. Extend with a slow independent
+                // exponential falloff, even when the loop candidate's
+                // local RMS is almost level (otherwise it can drone).
+                voice.extension_frames = voice.extension_frames.max(1);
             }
             if voice.extension_frames > 0 {
                 voice.extension_gain *= self.sustain_decay_per_frame;
                 voice.extension_frames += 1;
             }
-            if voice.position >= sample.frames() as f64
+            if voice.position >= sample_frames as f64
                 || (voice.fade_total > 0 && voice.fade_remaining == 0)
                 || (looping.is_some() && voice.loop_gain < 0.0005)
+                || (native_loop.is_some() && voice.extension_gain < 0.0005)
                 || voice.extension_frames > (self.output_rate * 20.0) as u64
             {
                 continue;
@@ -1316,17 +1499,29 @@ impl Engine {
             let mut pcm = if self.audition_raw_pcm {
                 let frame = voice.position as usize;
                 [
-                    sample.pcm[0][frame] as f32 / 32768.0,
-                    sample.pcm[1][frame] as f32 / 32768.0,
+                    pcm_view.left[frame] as f32 / 32768.0,
+                    pcm_view.right[frame] as f32 / 32768.0,
                 ]
             } else {
-                self.sinc.read(sample, voice.position, voice.step)
+                self.sinc.read_pcm(pcm_view, voice.position, voice.step)
             };
+            if let Some((ls, le)) = native_loop {
+                let fade = voice.native_loop_fade;
+                if fade > 0 && voice.position >= (le - fade) as f64 {
+                    let alt_pos = ls as f64 + voice.position - (le - fade) as f64;
+                    let alt = self.sinc.read_pcm(pcm_view, alt_pos, voice.step);
+                    let frac = ((voice.position - (le - fade) as f64) / fade as f64)
+                        .clamp(0.0, 1.0) as f32;
+                    let weight = frac * frac * (3.0 - 2.0 * frac);
+                    pcm[0] = pcm[0] * (1.0 - weight) + alt[0] * weight;
+                    pcm[1] = pcm[1] * (1.0 - weight) + alt[1] * weight;
+                }
+            }
             if let Some(plan) = looping {
                 if voice.position >= (plan.end - plan.fade) as f64 {
                     let alternate_position =
                         plan.start as f64 + voice.position - (plan.end - plan.fade) as f64;
-                    let alternate = self.sinc.read(sample, alternate_position, voice.step);
+                    let alternate = self.sinc.read_pcm(pcm_view, alternate_position, voice.step);
                     let weight = plan.mix_weight(voice.position);
                     // Equal-gain: the signals were matched for phase and level
                     // during import. Avoid equal-power boosts for correlated PCM.
@@ -1355,12 +1550,12 @@ impl Engine {
                 };
                 ((voice.elapsed_frames + 1) as f32 / ramp as f32).min(1.0)
             };
-            // Near the very end of finite NPNO strokes the source may still
+            // Near the very end of finite strokes the source may still
             // contain non-zero samples. A short, pitch-independent fade avoids
             // the endpoint becoming a one-sample discontinuity (click), but
             // never repeats or extends the source beyond its real duration.
-            let source_frames_left = sample.frames() as f64 - voice.position;
-            let tail = if self.audition_raw_pcm || looping.is_some() {
+            let source_frames_left = sample_frames as f64 - voice.position;
+            let tail = if self.audition_raw_pcm || looping.is_some() || native_loop.is_some() {
                 1.0
             } else {
                 (source_frames_left / (voice.step * f64::from(tail_frames))).clamp(0.0, 1.0) as f32
@@ -1374,8 +1569,14 @@ impl Engine {
             };
             let gain =
                 voice.velocity_gain * envelope * tail * voice.extension_gain * extension_tail;
-            out[0] += pcm[0] * gain;
-            out[1] += pcm[1] * gain;
+            if self.audition_raw_pcm {
+                out[0] += pcm[0] * gain;
+                out[1] += pcm[1] * gain;
+            } else {
+                let scaled = gain * voice.region_gain;
+                out[0] += pcm[0] * scaled * voice.pan[0];
+                out[1] += pcm[1] * scaled * voice.pan[1];
+            }
             voice.position += voice.step;
             voice.elapsed_frames += 1;
             if voice.fade_total > 0 {
@@ -2182,7 +2383,7 @@ mod tests {
             "release must follow the dynamically decaying source rather than jumping"
         );
 
-        let mut engine = Engine::new(Arc::clone(&engine.instrument), rate);
+        let mut engine = Engine::from_bank(Arc::clone(&engine.bank), rate);
         engine.set_long_sustain(true);
         engine.note_on(60, 100);
         for _ in 0..(35_002 * 25) {
@@ -2255,7 +2456,7 @@ mod tests {
             "old note declicks before being retired"
         );
         engine.all_notes_off();
-        engine.spawn(60, 127, Bank::Release, true, 1.0);
+        engine.spawn(60, 127, SampleRole::Release, true, 1.0);
         assert_eq!(
             engine.render_frame(),
             first,
@@ -2427,7 +2628,8 @@ mod tests {
             assert_eq!(sample.pcm[0], sample.pcm[1]);
             assert!(sample.onset_rms.is_finite());
         }
-        let mut engine = Engine::new(Arc::new(instrument), 35_002.0);
+        let instrument = Arc::new(instrument);
+        let mut engine = Engine::new(Arc::clone(&instrument), 35_002.0);
         engine.note_on(60, 96);
         let mut heard = false;
         for _ in 0..2_000 {
@@ -2440,7 +2642,7 @@ mod tests {
         engine.sustain(true);
         engine.note_on(60, 96); // no resonance bank: fall back to attack
         assert_eq!(
-            engine.instrument.samples[engine.voices.last().unwrap().sample_index].bank,
+            instrument.samples[engine.voices.last().unwrap().sample_index].bank,
             Bank::Attack
         );
         engine.note_off(60);

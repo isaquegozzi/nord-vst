@@ -95,7 +95,7 @@ pub(crate) struct SympatheticResonance {
     /// MIDI CC64 is continuous; the voice's physical damper threshold remains
     /// a separate behavior in the NPNO PCM voice engine.
     pedal_position: f32,
-    amount: f32,
+    current_amount: f32,
     target: f32,
     slew: f32,
     gate_slew: f32,
@@ -125,7 +125,7 @@ impl SympatheticResonance {
             keys: [false; 128],
             sostenuto_keys: [false; 128],
             pedal_position: 0.0,
-            amount: 0.0,
+            current_amount: 0.0,
             target: 0.0,
             slew: 1.0 / (0.025 * sample_rate as f32),
             gate_slew: 1.0 / (0.020 * sample_rate as f32),
@@ -172,14 +172,14 @@ impl SympatheticResonance {
 
     #[inline]
     pub(crate) fn process(&mut self, dry: [f32; 2]) -> [f32; 2] {
-        if self.target == 0.0 && self.amount == 0.0 {
+        if self.target == 0.0 && self.current_amount == 0.0 {
             return dry;
         }
-        let diff = self.target - self.amount;
-        self.amount += diff.clamp(-self.slew, self.slew);
+        let diff = self.target - self.current_amount;
+        self.current_amount += diff.clamp(-self.slew, self.slew);
         // Once the fade reaches zero, discard old energy. Re-enabling the
         // effect later must not resurrect a previous chord from stale poles.
-        if self.amount == 0.0 {
+        if self.current_amount == 0.0 {
             for string in &mut self.strings {
                 for mode in &mut string.modes {
                     mode.reset();
@@ -225,7 +225,7 @@ impl SympatheticResonance {
         }
         // Restrained amount: an optional acoustic layer, not reverb or a
         // replacement for dedicated pedal-down samples already in NPNO.
-        let wet = f64::from(self.amount) * WET_GAIN;
+        let wet = f64::from(self.current_amount) * WET_GAIN;
         [
             dry[0] + (resonated[0] * wet) as f32,
             dry[1] + (resonated[1] * wet) as f32,
@@ -457,7 +457,7 @@ mod tests {
         for _ in 0..2_000 {
             r.process([0.0, 0.0]);
         }
-        assert_eq!(r.amount, 0.0);
+        assert_eq!(r.current_amount, 0.0);
         r.set_amount(1.0);
         for _ in 0..2_000 {
             assert_eq!(r.process([0.0, 0.0]), [0.0, 0.0]);
