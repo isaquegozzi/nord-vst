@@ -29,7 +29,7 @@ fn safe_mode_requested() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        return windows_is_low_memory();
+        windows_is_low_memory()
     }
     #[cfg(not(target_os = "windows"))]
     false

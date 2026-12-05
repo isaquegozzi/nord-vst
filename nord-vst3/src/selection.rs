@@ -152,17 +152,14 @@ pub(crate) fn configured_file() -> Result<PathBuf, String> {
 fn read_config_file(path: &Path) -> io::Result<String> {
     let bytes = std::fs::read(path)?;
     if bytes.starts_with(&[0xff, 0xfe]) {
-        let mut chunks = bytes[2..].chunks_exact(2);
-        let wide: Vec<u16> = chunks
-            .by_ref()
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        if !chunks.remainder().is_empty() {
+        let (chunks, remainder) = bytes[2..].as_chunks::<2>();
+        if !remainder.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "odd number of bytes in UTF-16 instrument.path",
             ));
         }
+        let wide: Vec<u16> = chunks.iter().copied().map(u16::from_le_bytes).collect();
         return String::from_utf16(&wide)
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err));
     }
@@ -938,10 +935,13 @@ mod tests {
         for unit in r"C:\Nord Samples\Felt Upright XL 6.2.npno".encode_utf16() {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
+        let thread_name = std::thread::current()
+            .name()
+            .unwrap_or("test")
+            .replace([':', '/', '\\'], "_");
         let dir = std::env::temp_dir().join(format!(
-            "nord-config-utf16-{}-{}.path",
+            "nord-config-utf16-{}-{thread_name}.path",
             std::process::id(),
-            std::thread::current().name().unwrap_or("test")
         ));
         std::fs::write(&dir, bytes).unwrap();
         let result = read_config_file(&dir);

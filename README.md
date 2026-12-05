@@ -133,7 +133,7 @@ Quando nenhuma variável de ambiente estiver definida, o plugin lê o caminho ab
 ### Pré-requisitos
 
 - Toolchain **Rust** estável (edition 2024; `rustc >= 1.99`)
-- **Linux:** X11/XCB, OpenGL, ALSA e JACK dev libs (`libasound2-dev libjack-jackd2-dev libgl1-mesa-dev libx11-dev libxcursor-dev libxrandr-dev libxi-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcb-xfixes0-dev pkg-config`)
+- **Linux:** X11/XCB, OpenGL, ALSA e JACK dev libs (`libasound2-dev libjack-jackd2-dev libgl1-mesa-dev libx11-dev libx11-xcb-dev libxcursor-dev libxext-dev libxfixes-dev libxi-dev libxinerama-dev libxrandr-dev libxrender-dev libxcb1-dev libxcb-dri2-0-dev libxcb-icccm4-dev libxcb-xfixes0-dev pkg-config`)
 - **Windows:** Visual Studio Build Tools com *Desktop development with C++* (MSVC) — detalhes em [`nord-vst3/WINDOWS.md`](nord-vst3/WINDOWS.md)
 
 ### Testes DSP, auditoria zero-alloc e Clippy

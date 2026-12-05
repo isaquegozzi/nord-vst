@@ -78,16 +78,16 @@ fn available_physical_memory() -> Option<u64> {
 
 #[cfg(windows)]
 fn ensure_memory_for(additional_bytes: u64, context: &str) -> EngineResult<()> {
-    if let Some(available) = available_physical_memory() {
-        if !enough_memory_for(available, additional_bytes) {
-            return Err(format!(
-                "Insufficient free RAM to {context}: need around {} MiB plus {} MiB reserve; only {} MiB physically available. Close other programs or use a smaller piano library.",
-                additional_bytes.div_ceil(1024 * 1024),
-                NPNO_MEMORY_RESERVE / (1024 * 1024),
-                available / (1024 * 1024),
-            )
-            .into());
-        }
+    if let Some(available) = available_physical_memory()
+        && !enough_memory_for(available, additional_bytes)
+    {
+        return Err(format!(
+            "Insufficient free RAM to {context}: need around {} MiB plus {} MiB reserve; only {} MiB physically available. Close other programs or use a smaller piano library.",
+            additional_bytes.div_ceil(1024 * 1024),
+            NPNO_MEMORY_RESERVE / (1024 * 1024),
+            available / (1024 * 1024),
+        )
+        .into());
     }
     Ok(())
 }
