@@ -20,10 +20,18 @@ use crate::sustain::SustainLoop;
 use crate::{EngineResult, SOFT_MAX_SHELF_DB, SOFT_TARGET_CUT_DB, VelocityMode};
 use std::array;
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 const MAX_INCLUDE_DEPTH: usize = 8;
+const MAX_TOTAL_INCLUDES: usize = 256;
+const MAX_DEFINES: usize = 512;
+const MAX_DEFINE_VALUE_BYTES: usize = 1_024;
+const MAX_EXPANDED_LINE_BYTES: usize = 16_384;
+const MAX_TOTAL_PARSED_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SUBSTITUTION_PASSES: usize = 8;
+const MAX_SUBSTITUTIONS_PER_FILE: usize = 100_000;
 
 #[derive(Debug)]
 struct SfzRegionData {
@@ -66,7 +74,12 @@ impl SfzBank {
         let base_dir = path
             .parent()
             .ok_or_else(|| format!("SFZ path has no parent directory: {}", path.display()))?;
-        let script = std::fs::read_to_string(path)?;
+        let base_dir = if base_dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            base_dir
+        };
+        let script = read_bounded_utf8(path, MAX_TOTAL_PARSED_BYTES)?;
         let name = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -76,8 +89,14 @@ impl SfzBank {
 
     /// Load an SFZ script string resolving sample files relative to `base_dir`.
     pub fn load_from_str(script: &str, base_dir: &Path, name: &str) -> EngineResult<Self> {
-        let mut defines = HashMap::new();
-        let expanded = preprocess_sfz(script, base_dir, &mut defines, 0)?;
+        let canonical_base = std::fs::canonicalize(base_dir).map_err(|err| {
+            format!(
+                "SFZ base directory cannot be resolved {}: {err}",
+                base_dir.display()
+            )
+        })?;
+        let mut ctx = PreprocessContext::default();
+        let expanded = preprocess_sfz(script, &canonical_base, &canonical_base, &mut ctx, 0)?;
         let parsed = parse_sfz_regions(&expanded)?;
         if parsed.is_empty() {
             return Err("SFZ file defines no playable <region> entries".into());
@@ -113,7 +132,7 @@ impl SfzBank {
                 )
                 .into());
             }
-            let full_path = base_dir.join(&safe_rel);
+            let full_path = resolve_contained_path(&canonical_base, &canonical_base, &joined_rel)?;
             let decoded = if let Some(cached) = wav_cache.get(&full_path) {
                 cached.clone()
             } else {
@@ -476,52 +495,211 @@ fn precompute_sfz_soft_partners(regions: &mut [SfzRegionData]) -> bool {
 // SFZ Preprocessor (#define / #include) & Parser
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
+struct PreprocessContext {
+    defines: Vec<(String, String)>,
+    total_includes: usize,
+    total_parsed_bytes: usize,
+    total_output_bytes: usize,
+    total_substitutions: usize,
+}
+
+fn read_bounded_utf8(path: &Path, max_bytes: usize) -> EngineResult<String> {
+    let file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(format!(
+            "SFZ file exceeds maximum allowed size ({max_bytes} bytes): {}",
+            path.display()
+        )
+        .into());
+    }
+    String::from_utf8(bytes)
+        .map_err(|err| format!("SFZ file is not valid UTF-8 {}: {err}", path.display()).into())
+}
+
+fn replace_bounded(
+    input: &str,
+    key: &str,
+    val: &str,
+    max_bytes: usize,
+    total_substitutions: &mut usize,
+) -> EngineResult<Option<String>> {
+    let Some(first) = input.find(key) else {
+        return Ok(None);
+    };
+    let mut out = String::with_capacity(input.len().min(max_bytes));
+    let mut rest = input;
+    let mut match_pos = first;
+    loop {
+        let prefix = &rest[..match_pos];
+        if out.len() + prefix.len() + val.len() > max_bytes {
+            return Err(format!(
+                "SFZ #define expansion exceeds maximum line size ({max_bytes} bytes)"
+            )
+            .into());
+        }
+        *total_substitutions += 1;
+        if *total_substitutions > MAX_SUBSTITUTIONS_PER_FILE {
+            return Err(format!(
+                "SFZ #define substitution limit exceeded ({MAX_SUBSTITUTIONS_PER_FILE})"
+            )
+            .into());
+        }
+        out.push_str(prefix);
+        out.push_str(val);
+        rest = &rest[match_pos + key.len()..];
+        match rest.find(key) {
+            Some(next) => match_pos = next,
+            None => break,
+        }
+    }
+    if out.len() + rest.len() > max_bytes {
+        return Err(format!(
+            "SFZ #define expansion exceeds maximum line size ({max_bytes} bytes)"
+        )
+        .into());
+    }
+    out.push_str(rest);
+    Ok(Some(out))
+}
+
+fn expand_defines_line(line: &str, ctx: &mut PreprocessContext) -> EngineResult<String> {
+    if line.len() > MAX_EXPANDED_LINE_BYTES {
+        return Err(format!(
+            "SFZ line exceeds maximum allowed length ({MAX_EXPANDED_LINE_BYTES} bytes)"
+        )
+        .into());
+    }
+    let mut substituted = line.to_owned();
+    if ctx.defines.is_empty() || !substituted.contains('$') {
+        return Ok(substituted);
+    }
+    for _pass in 0..MAX_SUBSTITUTION_PASSES {
+        let mut changed = false;
+        for (k, v) in &ctx.defines {
+            if !substituted.contains('$') {
+                break;
+            }
+            if let Some(next) = replace_bounded(
+                &substituted,
+                k.as_str(),
+                v.as_str(),
+                MAX_EXPANDED_LINE_BYTES,
+                &mut ctx.total_substitutions,
+            )? {
+                substituted = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(substituted);
+        }
+    }
+    if substituted.contains('$')
+        && ctx
+            .defines
+            .iter()
+            .any(|(k, _)| substituted.contains(k.as_str()))
+    {
+        return Err(format!(
+            "SFZ #define expansion exceeded maximum pass depth ({MAX_SUBSTITUTION_PASSES}; possible recursive macro)"
+        )
+        .into());
+    }
+    Ok(substituted)
+}
+
 fn preprocess_sfz(
     script: &str,
-    base_dir: &Path,
-    defines: &mut HashMap<String, String>,
+    canonical_base: &Path,
+    current_dir: &Path,
+    ctx: &mut PreprocessContext,
     depth: usize,
 ) -> EngineResult<String> {
     if depth > MAX_INCLUDE_DEPTH {
         return Err("SFZ #include depth limit exceeded".into());
     }
-    let mut output = String::with_capacity(script.len());
+    ctx.total_parsed_bytes = ctx.total_parsed_bytes.saturating_add(script.len());
+    if ctx.total_parsed_bytes > MAX_TOTAL_PARSED_BYTES {
+        return Err(format!(
+            "SFZ total parsed size limit exceeded ({MAX_TOTAL_PARSED_BYTES} bytes)"
+        )
+        .into());
+    }
+    let mut output = String::with_capacity(script.len().min(MAX_TOTAL_PARSED_BYTES));
     for raw_line in script.lines() {
         let line = raw_line.split("//").next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("#define") {
+        if let Some(rest) = line.strip_prefix("#define")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
             let mut parts = rest.trim().splitn(2, char::is_whitespace);
             if let (Some(key), Some(val)) = (parts.next(), parts.next()) {
                 let key = key.trim();
                 let val = val.trim();
-                if !key.is_empty() {
-                    defines.insert(key.to_owned(), val.to_owned());
+                if key.starts_with('$') && key.len() > 1 {
+                    if val.len() > MAX_DEFINE_VALUE_BYTES {
+                        return Err(format!(
+                            "SFZ #define value for '{key}' exceeds maximum size ({MAX_DEFINE_VALUE_BYTES} bytes)"
+                        )
+                        .into());
+                    }
+                    if let Some((_, existing)) = ctx.defines.iter_mut().find(|(k, _)| k == key) {
+                        *existing = val.to_owned();
+                    } else {
+                        if ctx.defines.len() >= MAX_DEFINES {
+                            return Err(format!(
+                                "SFZ #define entry limit exceeded ({MAX_DEFINES})"
+                            )
+                            .into());
+                        }
+                        ctx.defines.push((key.to_owned(), val.to_owned()));
+                        ctx.defines.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+                    }
                 }
             }
             continue;
         }
-        if let Some(rest) = line.strip_prefix("#include") {
+        if let Some(rest) = line.strip_prefix("#include")
+            && (rest.is_empty()
+                || rest.starts_with(char::is_whitespace)
+                || rest.starts_with('"')
+                || rest.starts_with('\''))
+        {
+            ctx.total_includes += 1;
+            if ctx.total_includes > MAX_TOTAL_INCLUDES {
+                return Err(format!(
+                    "SFZ #include total file limit exceeded ({MAX_TOTAL_INCLUDES})"
+                )
+                .into());
+            }
             let target = rest.trim().trim_matches('"').trim_matches('\'');
-            let safe_rel = validate_relative_path(target)?;
-            let include_path = base_dir.join(&safe_rel);
-            let included_text = std::fs::read_to_string(&include_path).map_err(|err| {
-                format!("SFZ failed to #include {}: {err}", include_path.display())
+            let canonical_include = resolve_contained_path(canonical_base, current_dir, target)?;
+            let remaining = MAX_TOTAL_PARSED_BYTES.saturating_sub(ctx.total_parsed_bytes);
+            let included_text = read_bounded_utf8(&canonical_include, remaining).map_err(|err| {
+                format!(
+                    "SFZ failed to #include {}: {err}",
+                    canonical_include.display()
+                )
             })?;
-            let sub_base = include_path.parent().unwrap_or(base_dir);
-            let expanded = preprocess_sfz(&included_text, sub_base, defines, depth + 1)?;
+            let sub_base = canonical_include.parent().unwrap_or(canonical_base);
+            let expanded =
+                preprocess_sfz(&included_text, canonical_base, sub_base, ctx, depth + 1)?;
             output.push_str(&expanded);
             output.push('\n');
             continue;
         }
-        let mut substituted = line.to_owned();
-        if !defines.is_empty() && substituted.contains('$') {
-            for (k, v) in defines.iter() {
-                if substituted.contains(k.as_str()) {
-                    substituted = substituted.replace(k.as_str(), v.as_str());
-                }
-            }
+        let substituted = expand_defines_line(line, ctx)?;
+        ctx.total_output_bytes = ctx.total_output_bytes.saturating_add(substituted.len() + 1);
+        if ctx.total_output_bytes > MAX_TOTAL_PARSED_BYTES {
+            return Err(format!(
+                "SFZ expanded document size limit exceeded ({MAX_TOTAL_PARSED_BYTES} bytes)"
+            )
+            .into());
         }
         output.push_str(&substituted);
         output.push('\n');
@@ -918,6 +1096,24 @@ fn validate_relative_path(raw: &str) -> EngineResult<PathBuf> {
     Ok(clean)
 }
 
+fn resolve_contained_path(
+    canonical_base: &Path,
+    current_dir: &Path,
+    raw: &str,
+) -> EngineResult<PathBuf> {
+    let safe_rel = validate_relative_path(raw)?;
+    let candidate = current_dir.join(&safe_rel);
+    let canonical_target = std::fs::canonicalize(&candidate)
+        .map_err(|err| format!("SFZ unable to resolve path {}: {err}", candidate.display()))?;
+    if !canonical_target.starts_with(canonical_base) {
+        return Err(format!(
+            "SFZ path escapes base directory (symlink containment violation): {raw}"
+        )
+        .into());
+    }
+    Ok(canonical_target)
+}
+
 #[derive(Clone)]
 struct DecodedWav {
     left: Arc<[i16]>,
@@ -1117,5 +1313,218 @@ lokey=c3 hikey=c5 pitch_keycenter=c4
         assert!(validate_relative_path("a/../../escape.wav").is_err());
         assert!(validate_relative_path("/etc/passwd").is_err());
         assert!(validate_relative_path("Samples/Piano C4.wav").is_ok());
+    }
+
+    fn unique_temp_dir(prefix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_escapes_in_include_and_sample_paths() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("nord-sfz-symlink");
+        let base_dir = root.join("bank");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&base_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_wav = outside_dir.join("secret.wav");
+        write_test_wav(&outside_wav, 44_100, 1, 261.63, 2_000, 0.5);
+        let outside_sfz = outside_dir.join("secret.sfz");
+        std::fs::write(&outside_sfz, "<region> key=60 sample=inside.wav\n").unwrap();
+
+        let inside_wav = base_dir.join("inside.wav");
+        write_test_wav(&inside_wav, 44_100, 1, 261.63, 2_000, 0.5);
+
+        // 1. Symlink escape on #include must be rejected.
+        symlink(&outside_sfz, base_dir.join("escape_inc.sfz")).unwrap();
+        let inc_err = SfzBank::load_from_str("#include \"escape_inc.sfz\"\n", &base_dir, "IncTest")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            inc_err.contains("escapes base directory"),
+            "unexpected #include symlink error: {inc_err}"
+        );
+
+        // 2. Direct file symlink escape on sample= must be rejected.
+        symlink(&outside_wav, base_dir.join("escape_sample.wav")).unwrap();
+        let sample_err = SfzBank::load_from_str(
+            "<region> key=60 sample=escape_sample.wav\n",
+            &base_dir,
+            "SampleTest",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            sample_err.contains("escapes base directory"),
+            "unexpected sample= symlink error: {sample_err}"
+        );
+
+        // 3. Directory symlink escape on sample= must also be rejected.
+        symlink(&outside_dir, base_dir.join("linked_outside")).unwrap();
+        let dir_err = SfzBank::load_from_str(
+            "<region> key=60 sample=linked_outside/secret.wav\n",
+            &base_dir,
+            "DirLinkTest",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            dir_err.contains("escapes base directory"),
+            "unexpected dir symlink error: {dir_err}"
+        );
+
+        // 4. Symlink pointing strictly inside base_dir remains permitted.
+        symlink(&inside_wav, base_dir.join("alias_inside.wav")).unwrap();
+        let ok_bank = SfzBank::load_from_str(
+            "<region> key=60 sample=alias_inside.wav\n",
+            &base_dir,
+            "InsideLink",
+        )
+        .expect("internal symlink within base_dir should be allowed");
+        assert_eq!(ok_bank.sample_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_define_billion_laughs_recursive_macros_and_count_caps() {
+        let dir = unique_temp_dir("nord-sfz-define-dos");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_wav(&dir.join("c4.wav"), 44_100, 1, 261.63, 2_000, 0.5);
+
+        // 1. Exponential billion-laughs macro expansion bomb.
+        let bomb = "\
+#define $A XXXXXXXXXX
+#define $B $A$A$A$A$A$A$A$A$A$A
+#define $C $B$B$B$B$B$B$B$B$B$B
+#define $D $C$C$C$C$C$C$C$C$C$C
+#define $E $D$D$D$D$D$D$D$D$D$D
+#define $F $E$E$E$E$E$E$E$E$E$E
+<region> key=60 sample=$F.wav
+";
+        let bomb_err = SfzBank::load_from_str(bomb, &dir, "Bomb")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            bomb_err.contains("exceeds maximum") || bomb_err.contains("limit exceeded"),
+            "unexpected billion-laughs error: {bomb_err}"
+        );
+
+        // 2. Self-referential and mutually recursive #define macros.
+        let self_rec = "#define $A $A\n<region> key=60 sample=$A.wav\n";
+        assert!(
+            SfzBank::load_from_str(self_rec, &dir, "SelfRec")
+                .unwrap_err()
+                .to_string()
+                .contains("pass depth")
+        );
+        let mutual_rec = "#define $A $B\n#define $B $A\n<region> key=60 sample=$A.wav\n";
+        assert!(
+            SfzBank::load_from_str(mutual_rec, &dir, "MutualRec")
+                .unwrap_err()
+                .to_string()
+                .contains("pass depth")
+        );
+
+        // 3. #define entry count cap.
+        let mut many_defines = String::new();
+        for i in 0..=MAX_DEFINES {
+            many_defines.push_str(&format!("#define $K{i} 1\n"));
+        }
+        many_defines.push_str("<region> key=60 sample=c4.wav\n");
+        assert!(
+            SfzBank::load_from_str(&many_defines, &dir, "ManyDefines")
+                .unwrap_err()
+                .to_string()
+                .contains("entry limit")
+        );
+
+        // 4. #define value size cap.
+        let huge_val = format!(
+            "#define $HUGE {}\n<region> key=60 sample=c4.wav\n",
+            "A".repeat(MAX_DEFINE_VALUE_BYTES + 1)
+        );
+        assert!(
+            SfzBank::load_from_str(&huge_val, &dir, "HugeDefine")
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds maximum size")
+        );
+
+        // 5. Valid chained #define continues to work deterministically.
+        let valid_chain = "\
+#define $DIR .
+#define $SAMPLE $DIR/c4.wav
+<region> key=60 sample=$SAMPLE
+";
+        let ok = SfzBank::load_from_str(valid_chain, &dir, "ValidChain").unwrap();
+        assert_eq!(ok.sample_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_include_fanout_bomb_and_depth_caps() {
+        let dir = unique_temp_dir("nord-sfz-include-dos");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_test_wav(&dir.join("c4.wav"), 44_100, 1, 261.63, 2_000, 0.5);
+
+        // 1. Fan-out bomb at depth 2: root includes mid 20x, mid includes leaf 20x = 420 includes > MAX_TOTAL_INCLUDES.
+        std::fs::write(dir.join("leaf.sfz"), "<region> key=60 sample=c4.wav\n").unwrap();
+        let mid_script = "#include \"leaf.sfz\"\n".repeat(20);
+        std::fs::write(dir.join("mid.sfz"), &mid_script).unwrap();
+        let root_script = "#include \"mid.sfz\"\n".repeat(20);
+        let fanout_err = SfzBank::load_from_str(&root_script, &dir, "Fanout")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            fanout_err.contains("total file limit exceeded"),
+            "unexpected fanout error: {fanout_err}"
+        );
+
+        // 2. Depth cap: chain of MAX_INCLUDE_DEPTH + 1 includes.
+        for i in 0..=MAX_INCLUDE_DEPTH {
+            let next = if i == MAX_INCLUDE_DEPTH {
+                "<region> key=60 sample=c4.wav\n".to_owned()
+            } else {
+                format!("#include \"d{}.sfz\"\n", i + 1)
+            };
+            std::fs::write(dir.join(format!("d{i}.sfz")), next).unwrap();
+        }
+        let depth_err = SfzBank::load_from_str("#include \"d0.sfz\"\n", &dir, "DepthBomb")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            depth_err.contains("depth limit exceeded"),
+            "unexpected depth error: {depth_err}"
+        );
+
+        // 3. Expanded document size cap (small input expanding beyond MAX_TOTAL_PARSED_BYTES).
+        let big_val = "X".repeat(1_000);
+        let repeated_line = format!("<region> sample={}.wav\n", "$BIG".repeat(15));
+        let line_count = (MAX_TOTAL_PARSED_BYTES / 15_000) + 2;
+        let mut doc_bomb = format!("#define $BIG {big_val}\n");
+        for _ in 0..line_count {
+            doc_bomb.push_str(&repeated_line);
+        }
+        let size_err = SfzBank::load_from_str(&doc_bomb, &dir, "DocBomb")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            size_err.contains("size limit exceeded"),
+            "unexpected doc size error: {size_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

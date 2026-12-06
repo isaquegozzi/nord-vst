@@ -1416,6 +1416,18 @@ impl Engine {
         self.soft_pedal_down = down;
     }
 
+    pub fn sustain_position(&self) -> u8 {
+        self.sustain_position
+    }
+
+    pub fn sostenuto_down(&self) -> bool {
+        self.sostenuto_down
+    }
+
+    pub fn soft_pedal_down(&self) -> bool {
+        self.soft_pedal_down
+    }
+
     pub fn all_notes_off(&mut self) {
         self.voices.clear();
         self.sustain_down = false;

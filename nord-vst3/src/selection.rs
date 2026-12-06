@@ -171,8 +171,15 @@ fn read_config_file(path: &Path) -> io::Result<String> {
     std::fs::read_to_string(path)
 }
 
-pub(crate) fn initial_kind() -> PianoKind {
-    configured_file()
+fn initial_kind_with(
+    get_env: &impl Fn(&str) -> Option<OsString>,
+    read_config: &impl Fn(&Path) -> io::Result<String>,
+) -> PianoKind {
+    // An explicit NORD_BANK_DIR populates slots starting at index 0 (Astoria).
+    if environment_path(get_env, "NORD_BANK_DIR").is_some() {
+        return PianoKind::Astoria;
+    }
+    configured_file_with(get_env, read_config)
         .ok()
         .and_then(|p| {
             if let Some(known) = p
@@ -188,6 +195,10 @@ pub(crate) fn initial_kind() -> PianoKind {
             None
         })
         .unwrap_or(PianoKind::Felt)
+}
+
+pub(crate) fn initial_kind() -> PianoKind {
+    initial_kind_with(&|key| std::env::var_os(key), &|path| read_config_file(path))
 }
 
 fn is_open_bank_path(path: &Path) -> bool {
@@ -311,9 +322,10 @@ impl SlotCatalog {
         configured_file: Option<&Path>,
         explicit_directory: bool,
     ) -> Self {
-        let configured_is_npno = configured_file
-            .and_then(|p| p.extension())
-            .is_some_and(|e| e.eq_ignore_ascii_case("npno"));
+        let configured_is_npno = !explicit_directory
+            && configured_file
+                .and_then(|p| p.extension())
+                .is_some_and(|e| e.eq_ignore_ascii_case("npno"));
         let has_known_npno = PianoKind::ALL
             .iter()
             .any(|kind| root.join(kind.filename()).is_file());
@@ -355,17 +367,19 @@ impl SlotCatalog {
 
         // Scan directory for open-source .sf2 / .sfz files.
         let mut discovered = scan_open_banks(root);
-        if let Some(file) = configured_file
-            && file.is_file()
-            && is_open_bank_path(file)
-            && !discovered.iter().any(|existing| existing == file)
-        {
-            discovered.insert(0, file.to_path_buf());
-        } else if let Some(file) = configured_file
-            && let Some(pos) = discovered.iter().position(|existing| existing == file)
-        {
-            let chosen = discovered.remove(pos);
-            discovered.insert(0, chosen);
+        if !explicit_directory {
+            if let Some(file) = configured_file
+                && file.is_file()
+                && is_open_bank_path(file)
+                && !discovered.iter().any(|existing| existing == file)
+            {
+                discovered.insert(0, file.to_path_buf());
+            } else if let Some(file) = configured_file
+                && let Some(pos) = discovered.iter().position(|existing| existing == file)
+            {
+                let chosen = discovered.remove(pos);
+                discovered.insert(0, chosen);
+            }
         }
 
         if discovered.len() == 1
@@ -1027,6 +1041,75 @@ mod tests {
         assert!(catalog.slot_label(PianoKind::Astoria).contains("[SFZ]"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nord_bank_dir_starts_at_slot_zero_instead_of_felt() {
+        let dir = PathBuf::from(TEST_DIR);
+
+        // 1. NORD_BANK_DIR alone starts at slot 0 (PianoKind::Astoria, index 0), not Felt (slot 3).
+        let bank_dir_only = |key: &str| {
+            (key == "NORD_BANK_DIR").then(|| dir.clone().into_os_string())
+        };
+        let kind = initial_kind_with(&bank_dir_only, &|_| {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        });
+        assert_eq!(kind, PianoKind::Astoria);
+        assert_eq!(kind as usize, 0);
+
+        // 2. NORD_BANK_DIR takes precedence even if an older instrument.path points to Felt.npno.
+        let bank_dir_with_legacy_config = |key: &str| match key {
+            "NORD_BANK_DIR" => Some(dir.clone().into_os_string()),
+            #[cfg(windows)]
+            "APPDATA" => Some(dir.clone().into_os_string()),
+            #[cfg(not(windows))]
+            "HOME" => Some(OsString::from("/home/musician")),
+            _ => None,
+        };
+        let legacy_felt_config =
+            |_: &Path| Ok(dir.join(PianoKind::Felt.filename()).display().to_string());
+        assert_eq!(
+            initial_kind_with(&bank_dir_with_legacy_config, &legacy_felt_config),
+            PianoKind::Astoria
+        );
+
+        // 3. Legacy NORD_NPNO_DIR without NORD_BANK_DIR preserves Felt (slot 3) default.
+        let legacy_npno_dir = |key: &str| {
+            (key == "NORD_NPNO_DIR").then(|| dir.clone().into_os_string())
+        };
+        assert_eq!(
+            initial_kind_with(&legacy_npno_dir, &|_| {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }),
+            PianoKind::Felt
+        );
+
+        // 4. End-to-end discovery with explicit_directory=true populates slot 0 first and ignores
+        //    an unrelated legacy .npno configured_file.
+        let temp = std::env::temp_dir().join(format!(
+            "nord-bank-dir-slot0-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&temp).unwrap();
+        let sfz_0 = temp.join("01_First_Grand.sfz");
+        let sfz_1 = temp.join("02_Second_Upright.sfz");
+        let sfz_2 = temp.join("03_Third_Soft.sfz");
+        let sfz_3 = temp.join("04_Fourth_Electric.sfz");
+        for p in [&sfz_0, &sfz_1, &sfz_2, &sfz_3] {
+            std::fs::write(p, "<region> sample=a.wav\n").unwrap();
+        }
+        let unrelated_npno = dir.join(PianoKind::Felt.filename());
+        let catalog = SlotCatalog::discover(&temp, Some(&unrelated_npno), true);
+        assert!(catalog.is_open_source_mode);
+        assert_eq!(catalog.target_for(kind).unwrap().path, sfz_0);
+        assert_eq!(catalog.slot(PianoKind::Astoria).unwrap().path, sfz_0);
+        assert_eq!(catalog.slot(PianoKind::Felt).unwrap().path, sfz_3);
+
+        let _ = std::fs::remove_dir_all(&temp);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "nord-vst3"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 publish = false
 description = "Open-source Rust DSP piano plugin (VST3/CLAP/Standalone) supporting SF2, SFZ, and NPNO sample banks"

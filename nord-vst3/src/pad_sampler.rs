@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 const VOICE_COUNT: usize = 64;
 const MIN_RELEASE_SECONDS: f32 = 0.005;
+const CHOKE_FADE_SECONDS: f32 = 0.012;
 const MAX_ENVELOPE_SECONDS: f32 = 30.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +165,26 @@ impl Voice {
         // Exact finite linear fade from the current envelope, including when a
         // player lifts a key before the attack has finished.
         self.release_step = self.envelope / (seconds * rate).max(1.0);
+    }
+
+    fn choke(&mut self, seconds: f32, rate: f32) {
+        if !self.active {
+            return;
+        }
+        self.key_down = false;
+        if self.envelope <= 0.0 {
+            self.active = false;
+            return;
+        }
+        let choke_step = self.envelope / (seconds * rate).max(1.0);
+        if self.released {
+            // Accelerate longer release tails to the choke ramp without
+            // slowing down a voice that is already fading faster.
+            self.release_step = self.release_step.max(choke_step);
+        } else {
+            self.released = true;
+            self.release_step = choke_step;
+        }
     }
 }
 
@@ -320,6 +341,17 @@ impl PadEngine {
         let script = std::fs::read_to_string(path)
             .map_err(|error| format!("Unable to read bell map {}: {error}", path.display()))?;
         let folder = path.parent().ok_or("SFZ file has no parent folder")?;
+        let folder = if folder.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            folder
+        };
+        let canonical_folder = std::fs::canonicalize(folder).map_err(|error| {
+            format!(
+                "Unable to resolve bell SFZ folder {}: {error}",
+                folder.display()
+            )
+        })?;
         let mut regions = Vec::new();
         let mut current: Option<SfzRegion> = None;
         let mut release_seconds = 1.2;
@@ -413,10 +445,22 @@ impl PadEngine {
             {
                 return Err(format!("Unsupported or unsafe bell sample path {filename}"));
             }
+            let candidate = canonical_folder.join(relative);
+            let canonical_sample = std::fs::canonicalize(&candidate).map_err(|error| {
+                format!(
+                    "Unable to resolve bell sample {}: {error}",
+                    candidate.display()
+                )
+            })?;
+            if !canonical_sample.starts_with(&canonical_folder) {
+                return Err(format!(
+                    "Bell sample path escapes SFZ folder (symlink violation): {filename}"
+                ));
+            }
             let (frames, source_rate) = if let Some((frames, rate)) = samples.get(&filename) {
                 (Arc::clone(frames), *rate)
             } else {
-                let (frames, rate) = read_wav_frames(&folder.join(relative))?;
+                let (frames, rate) = read_wav_frames(&canonical_sample)?;
                 let frames = Arc::new(frames);
                 samples.insert(filename, (Arc::clone(&frames), rate));
                 (frames, rate)
@@ -581,7 +625,7 @@ impl PadEngine {
     pub fn choke_note(&mut self, note: u8) {
         for voice in &mut self.voices {
             if voice.note == note {
-                voice.active = false;
+                voice.choke(CHOKE_FADE_SECONDS, self.sample_rate);
             }
         }
     }
@@ -1117,5 +1161,142 @@ mod tests {
         assert!(pad.voices.iter().all(|v| !v.active));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn choke_note_fades_out_smoothly_over_12ms_without_click() {
+        let dir = std::env::temp_dir().join(format!(
+            "nord-pad-choke-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // Use a low-frequency 110 Hz sine so natural sample-to-sample waveform slope is tiny.
+        write_synthetic_pcm16_wav(&dir.join("tone.wav"), 48_000, 110.0, 8_000);
+        let sfz_path = dir.join("ChokePad.sfz");
+        std::fs::write(
+            &sfz_path,
+            "<region> sample=tone.wav lokey=0 hikey=127 pitch_keycenter=60 loop_mode=loop_continuous loop_start=500 loop_end=7000 ampeg_release=2.0\n",
+        )
+        .unwrap();
+
+        let mut pad = PadEngine::load(&sfz_path, 48_000.0).unwrap();
+        pad.set_attack_release(0.0, 2.0);
+        pad.note_on(60, 127);
+
+        // Advance until the sine wave is near a peak (~quarter period at 110 Hz = ~109 samples)
+        // so an abrupt cut to 0 would create a massive ~0.4 step discontinuity.
+        let mut prev = [0.0_f32; 2];
+        for _ in 0..109 {
+            prev = pad.render_frame();
+        }
+        assert!(
+            prev[0].abs() > 0.35,
+            "expected high amplitude right before choke, got {}",
+            prev[0]
+        );
+
+        pad.choke_note(60);
+
+        let expected_fade_frames = (48_000.0 * CHOKE_FADE_SECONDS).round() as usize; // 576
+        let mut max_step = 0.0_f32;
+        let mut mid_envelope = 0.0_f32;
+        for frame in 0..(expected_fade_frames + 64) {
+            let cur = pad.render_frame();
+            assert!(cur[0].is_finite() && cur[1].is_finite());
+            max_step = max_step
+                .max((cur[0] - prev[0]).abs())
+                .max((cur[1] - prev[1]).abs());
+            prev = cur;
+            if frame == expected_fade_frames / 2 {
+                mid_envelope = pad.voices[0].envelope;
+            }
+        }
+        assert!(
+            max_step < 0.02,
+            "choke_note caused an audible click discontinuity: max_step={max_step}"
+        );
+        assert!(
+            (0.35..=0.65).contains(&mid_envelope),
+            "expected smooth midway envelope around 0.5 at 6ms, got {mid_envelope}"
+        );
+        assert!(
+            pad.voices.iter().all(|v| !v.active),
+            "choked voice must deactivate cleanly once 12ms ramp completes"
+        );
+        assert_eq!(pad.render_frame(), [0.0, 0.0]);
+
+        // Also verify choking a voice that is ALREADY in a long 2.0s release accelerates
+        // smoothly to ~12ms instead of ignoring the choke or clicking.
+        pad.note_on(60, 127);
+        for _ in 0..109 {
+            prev = pad.render_frame();
+        }
+        pad.note_off(60);
+        for _ in 0..16 {
+            prev = pad.render_frame();
+        }
+        assert!(pad.voices.iter().any(|v| v.active && v.released));
+        pad.choke_note(60);
+        let mut release_choke_max_step = 0.0_f32;
+        for _ in 0..(expected_fade_frames + 32) {
+            let cur = pad.render_frame();
+            release_choke_max_step = release_choke_max_step
+                .max((cur[0] - prev[0]).abs())
+                .max((cur[1] - prev[1]).abs());
+            prev = cur;
+        }
+        assert!(
+            release_choke_max_step < 0.02,
+            "choking an already-releasing voice clicked: max_step={release_choke_max_step}"
+        );
+        assert!(
+            pad.voices.iter().all(|v| !v.active),
+            "choking a slow-releasing voice must finish within ~12ms"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sfz_pad_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!(
+            "nord-pad-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pad_dir = root.join("pad");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(&pad_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_wav = outside_dir.join("secret.wav");
+        write_synthetic_pcm16_wav(&outside_wav, 44_100, 220.0, 2_000);
+        symlink(&outside_wav, pad_dir.join("escape.wav")).unwrap();
+
+        let sfz_path = pad_dir.join("EscapePad.sfz");
+        std::fs::write(
+            &sfz_path,
+            "<region> sample=escape.wav lokey=48 hikey=72 pitch_keycenter=60\n",
+        )
+        .unwrap();
+
+        let err = match PadEngine::load(&sfz_path, 48_000.0) {
+            Ok(_) => panic!("symlink escape in pad SFZ must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("escapes SFZ folder"),
+            "unexpected pad symlink error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -393,6 +393,7 @@ const PAD_UNLOADED: u8 = 0;
 const PAD_LOADING: u8 = 1;
 const PAD_READY: u8 = 2;
 const PAD_FAILED: u8 = 3;
+const RACK_B_MUTE_FADE_SECONDS: f64 = 0.012;
 
 #[derive(Clone, Copy)]
 struct PadRequest {
@@ -556,7 +557,12 @@ pub struct NordPiano {
     applied_long_sustain: Option<i32>,
     sustain_down: bool,
     sustain_position: u8,
+    sostenuto_down: bool,
+    soft_pedal_down: bool,
     rack_b_was_enabled: bool,
+    rack_b_gate: f32,
+    rack_b_gate_step: f32,
+    rack_b_pending_clear: bool,
     rack_a_smoothed: f32,
     rack_b_smoothed: f32,
     rack_smoothing_coefficient: f32,
@@ -613,7 +619,12 @@ impl Default for NordPiano {
             applied_long_sustain: None,
             sustain_down: false,
             sustain_position: 0,
+            sostenuto_down: false,
+            soft_pedal_down: false,
             rack_b_was_enabled: false,
+            rack_b_gate: 0.0,
+            rack_b_gate_step: 1.0,
+            rack_b_pending_clear: false,
             rack_a_smoothed: 1.0,
             rack_b_smoothed: 0.75,
             rack_smoothing_coefficient: 1.0,
@@ -926,6 +937,18 @@ impl NordPiano {
         }
     }
 
+    #[inline]
+    fn sync_pedals_to(
+        engine: &mut Engine,
+        sustain_position: u8,
+        sostenuto_down: bool,
+        soft_pedal_down: bool,
+    ) {
+        engine.set_sustain_position(sustain_position);
+        engine.sostenuto(sostenuto_down);
+        engine.soft_pedal(soft_pedal_down);
+    }
+
     fn receive_ready_engine(&mut self) {
         while let Ok(loaded) = self.loaded_receiver.try_recv() {
             if loaded.request.generation != self.ui.status.generation.load(Ordering::Acquire)
@@ -951,8 +974,18 @@ impl NordPiano {
             self.sync_library_gain();
             self.applied_long_sustain = None;
             self.sync_long_sustain();
-            // A new piano deliberately stops old voices and releases the pedal.
-            self.sustain_down = false;
+            // Old voices were already retired with the replaced engine. Sync
+            // live MIDI pedal state to the new Rack A engine without leaving
+            // `sustain_down` and `sustain_position` out of sync.
+            self.sustain_down = self.sustain_position >= 64;
+            if let Some(engine) = &mut self.engine {
+                Self::sync_pedals_to(
+                    engine,
+                    self.sustain_position,
+                    self.sostenuto_down,
+                    self.soft_pedal_down,
+                );
+            }
             self.ui
                 .status
                 .active
@@ -975,7 +1008,12 @@ impl NordPiano {
             if let Some(engine) = &mut self.engine_b {
                 configure_engine(engine, &self.params);
                 if self.params.rack_b_enabled.value() != 0 {
-                    engine.set_sustain_position(self.sustain_position);
+                    Self::sync_pedals_to(
+                        engine,
+                        self.sustain_position,
+                        self.sostenuto_down,
+                        self.soft_pedal_down,
+                    );
                 }
             }
             self.ui_b
@@ -989,20 +1027,32 @@ impl NordPiano {
     fn update_rack_b_enabled(&mut self) {
         let enabled = self.params.rack_b_enabled.value() != 0;
         if enabled != self.rack_b_was_enabled {
-            if let Some(engine) = &mut self.engine_b {
-                if enabled {
-                    engine.set_sustain_position(self.sustain_position);
-                } else {
-                    engine.all_notes_off();
-                    engine.set_sustain_position(0);
+            if enabled {
+                self.rack_b_pending_clear = false;
+                if let Some(engine) = &mut self.engine_b {
+                    Self::sync_pedals_to(
+                        engine,
+                        self.sustain_position,
+                        self.sostenuto_down,
+                        self.soft_pedal_down,
+                    );
                 }
+            } else if self.rack_b_gate <= 0.0 {
+                self.rack_b_pending_clear = false;
+                if let Some(engine) = &mut self.engine_b {
+                    engine.all_notes_off();
+                }
+            } else {
+                // Defer clearing Rack B voices until the 12 ms mute ramp
+                // finishes so disabling Rack B mid-note produces zero click.
+                self.rack_b_pending_clear = true;
             }
             self.rack_b_was_enabled = enabled;
         }
     }
 
     /// Called per output frame: bounded CPU, no heap allocation or locks.
-    /// The 12ms smoothing prevents clicks when adjusting rack faders.
+    /// The 12ms smoothing prevents clicks when adjusting rack faders or muting Rack B.
     fn render_mixed_frame(&mut self, master_gain: f32) -> [f32; 2] {
         let goal_a = rack_level(self.params.rack_a_level.value());
         let goal_b = rack_level(self.params.rack_b_level.value());
@@ -1014,13 +1064,18 @@ impl NordPiano {
         self.rack_a_smoothed += (goal_a - self.rack_a_smoothed) * self.rack_smoothing_coefficient;
         self.rack_b_smoothed += (goal_b - self.rack_b_smoothed) * self.rack_smoothing_coefficient;
         self.pad_smoothed += (goal_pad - self.pad_smoothed) * self.rack_smoothing_coefficient;
+        if self.rack_b_was_enabled {
+            self.rack_b_gate = (self.rack_b_gate + self.rack_b_gate_step).min(1.0);
+        } else if self.rack_b_gate > 0.0 {
+            self.rack_b_gate = (self.rack_b_gate - self.rack_b_gate_step).max(0.0);
+        }
         let a = if let Some(engine) = &mut self.engine {
             engine.output_gain = master_gain;
             engine.render_frame()
         } else {
             [0.0; 2]
         };
-        let b = if self.rack_b_was_enabled {
+        let b = if self.rack_b_gate > 0.0 {
             if let Some(engine) = &mut self.engine_b {
                 engine.output_gain = master_gain;
                 engine.render_frame()
@@ -1028,17 +1083,19 @@ impl NordPiano {
                 [0.0; 2]
             }
         } else {
+            if !self.rack_b_was_enabled && self.rack_b_pending_clear {
+                if let Some(engine) = &mut self.engine_b {
+                    engine.all_notes_off();
+                }
+                self.rack_b_pending_clear = false;
+            }
             [0.0; 2]
         };
         let piano_mix = mix_racks(
             a,
             b,
             self.rack_a_smoothed,
-            if self.rack_b_was_enabled {
-                self.rack_b_smoothed
-            } else {
-                0.0
-            },
+            self.rack_b_smoothed * self.rack_b_gate,
         );
         let pad = if self.pad_smoothed > 0.00001 {
             self.pad_engine
@@ -1100,6 +1157,7 @@ impl NordPiano {
                 }
             }
             MidiAction::SustainPosition(value) => {
+                let value = value.min(127);
                 self.sustain_position = value;
                 self.sustain_down = value >= 64;
                 if let Some(engine) = &mut self.engine {
@@ -1115,18 +1173,36 @@ impl NordPiano {
                 }
             }
             MidiAction::Sostenuto(down) => {
-                for engine in [&mut self.engine, &mut self.engine_b].into_iter().flatten() {
+                self.sostenuto_down = down;
+                if let Some(engine) = &mut self.engine {
                     engine.sostenuto(down);
+                }
+                if self.params.rack_b_enabled.value() != 0
+                    && let Some(engine) = &mut self.engine_b
+                {
+                    engine.sostenuto(down);
+                } else if !down
+                    && let Some(engine) = &mut self.engine_b
+                {
+                    engine.sostenuto(false);
                 }
             }
             MidiAction::SoftPedal(down) => {
-                for engine in [&mut self.engine, &mut self.engine_b].into_iter().flatten() {
+                self.soft_pedal_down = down;
+                if let Some(engine) = &mut self.engine {
+                    engine.soft_pedal(down);
+                }
+                if self.params.rack_b_enabled.value() != 0
+                    && let Some(engine) = &mut self.engine_b
+                {
                     engine.soft_pedal(down);
                 }
             }
             MidiAction::AllNotesOff => {
                 self.sustain_down = false;
                 self.sustain_position = 0;
+                self.sostenuto_down = false;
+                self.soft_pedal_down = false;
                 for engine in [&mut self.engine, &mut self.engine_b].into_iter().flatten() {
                     engine.all_notes_off();
                 }
@@ -1213,19 +1289,21 @@ impl NordPiano {
 #[doc(hidden)]
 pub mod rt_audit {
     use super::*;
+    pub use crate::pad_sampler::PadEngine;
 
     pub struct Harness {
         plugin: NordPiano,
+        alt_params: Arc<NordParams>,
         retire_handle: Option<std::thread::JoinHandle<()>>,
+        pad_retire_handle: Option<std::thread::JoinHandle<()>>,
     }
 
     impl Harness {
-        pub fn new(rack_a: Engine, rack_b: Engine, sample_rate: f64) -> Self {
-            let mut plugin = NordPiano::default();
-            let params = NordParams {
+        fn build_params(rack_b_enabled: i32, pad_enabled: i32) -> NordParams {
+            NordParams {
                 rack_b_enabled: IntParam::new(
                     "Rack B Enabled",
-                    1,
+                    rack_b_enabled,
                     IntRange::Linear { min: 0, max: 1 },
                 ),
                 rack_a_level: IntParam::new(
@@ -1238,14 +1316,42 @@ pub mod rt_audit {
                     70,
                     IntRange::Linear { min: 0, max: 100 },
                 ),
+                pad_enabled: IntParam::new(
+                    "PAD Rack Enabled",
+                    pad_enabled,
+                    IntRange::Linear { min: 0, max: 1 },
+                ),
+                pad_level: IntParam::new("PAD Volume", 50, IntRange::Linear { min: 0, max: 100 }),
+                pad_attack: FloatParam::new(
+                    "PAD Attack",
+                    0.005,
+                    FloatRange::Linear { min: 0.0, max: 4.0 },
+                ),
+                pad_release: FloatParam::new(
+                    "PAD Release",
+                    1.5,
+                    FloatRange::Linear {
+                        min: 0.05,
+                        max: 8.0,
+                    },
+                ),
+                ..Default::default()
+            }
+        }
+
+        pub fn new(rack_a: Engine, rack_b: Engine, sample_rate: f64) -> Self {
+            let mut plugin = NordPiano {
+                params: Arc::new(Self::build_params(1, 0)),
+                engine: Some(rack_a),
+                engine_b: Some(rack_b),
+                pad_rate: sample_rate,
+                rack_b_was_enabled: true,
+                rack_b_gate: 1.0,
+                rack_b_gate_step: (1.0 / (sample_rate * RACK_B_MUTE_FADE_SECONDS).max(1.0)) as f32,
+                rack_smoothing_coefficient: 1.0 - (-1.0 / (sample_rate * 0.012)).exp() as f32,
                 ..Default::default()
             };
-            plugin.params = Arc::new(params);
-            plugin.engine = Some(rack_a);
-            plugin.engine_b = Some(rack_b);
-            plugin.rack_b_was_enabled = true;
-            plugin.rack_smoothing_coefficient =
-                1.0 - (-1.0 / (sample_rate * 0.012)).exp() as f32;
+            let alt_params = Arc::new(Self::build_params(0, 0));
             plugin
                 .ui
                 .sample_rate_bits
@@ -1263,10 +1369,53 @@ pub mod rt_audit {
                     }
                 })
             });
+            let pad_retire_handle = plugin.pad_retired_receiver.take().map(|rx| {
+                std::thread::spawn(move || {
+                    while let Ok(old) = rx.recv() {
+                        drop(old);
+                    }
+                })
+            });
             Self {
                 plugin,
+                alt_params,
                 retire_handle,
+                pad_retire_handle,
             }
+        }
+
+        /// Install a pre-decoded `PadEngine` before entering the real-time audit section.
+        pub fn with_pad(mut self, mut pad: PadEngine) -> Self {
+            let rack_b_on = i32::from(self.plugin.params.rack_b_enabled.value() != 0);
+            self.plugin.params = Arc::new(Self::build_params(rack_b_on, 1));
+            self.alt_params = Arc::new(Self::build_params(1 - rack_b_on, 1));
+            let kind = selected_pad(&self.plugin.params);
+            pad.set_attack_release(
+                self.plugin.params.pad_attack.value(),
+                self.plugin.params.pad_release.value(),
+            );
+            self.plugin.pad_active_kind = kind;
+            self.plugin.pad_was_enabled = true;
+            self.plugin.pad_smoothed =
+                pad_output_gain(self.plugin.params.pad_level.value(), kind);
+            self.plugin
+                .pad_requested
+                .store(kind as u8, Ordering::Release);
+            self.plugin.pad_phase.store(PAD_READY, Ordering::Release);
+            self.plugin.pad_engine = Some(pad);
+            self
+        }
+
+        /// Toggle Rack B enable state with zero heap allocation or deallocation
+        /// by swapping pre-allocated parameter snapshots.
+        pub fn set_rack_b_enabled(&mut self, enabled: bool) {
+            if (self.plugin.params.rack_b_enabled.value() != 0) != enabled {
+                std::mem::swap(&mut self.plugin.params, &mut self.alt_params);
+            }
+        }
+
+        pub fn rack_b_gate(&self) -> f32 {
+            self.plugin.rack_b_gate
         }
 
         /// Enqueue an already-prepared replacement engine for Rack A (simulating
@@ -1286,6 +1435,31 @@ pub mod rt_audit {
                 .requested
                 .store(kind as u8, Ordering::Release);
             let _ = self.plugin.loaded_sender.try_send(Loaded {
+                request: Request {
+                    kind,
+                    generation,
+                    sample_rate,
+                },
+                engine: replacement,
+            });
+        }
+
+        /// Enqueue an already-prepared replacement engine for Rack B.
+        pub fn stage_rack_b_hot_swap(&self, replacement: Engine, sample_rate: f64) {
+            let kind = selected_piano_b(&self.plugin.params);
+            let generation = self
+                .plugin
+                .ui_b
+                .status
+                .generation
+                .fetch_add(1, Ordering::AcqRel)
+                + 1;
+            self.plugin
+                .ui_b
+                .status
+                .requested
+                .store(kind as u8, Ordering::Release);
+            let _ = self.plugin.loaded_sender_b.try_send(Loaded {
                 request: Request {
                     kind,
                     generation,
@@ -1337,6 +1511,9 @@ pub mod rt_audit {
             let old = std::mem::replace(&mut self.plugin, dummy);
             drop(old);
             if let Some(handle) = self.retire_handle.take() {
+                let _ = handle.join();
+            }
+            if let Some(handle) = self.pad_retire_handle.take() {
                 let _ = handle.join();
             }
         }
@@ -1477,7 +1654,14 @@ impl Plugin for NordPiano {
         self.applied_long_sustain = None;
         self.sustain_down = false;
         self.sustain_position = 0;
+        self.sostenuto_down = false;
+        self.soft_pedal_down = false;
         self.rack_b_was_enabled = self.params.rack_b_enabled.value() != 0;
+        self.rack_b_gate = if self.rack_b_was_enabled { 1.0 } else { 0.0 };
+        self.rack_b_gate_step =
+            (1.0 / (f64::from(buffer_config.sample_rate) * RACK_B_MUTE_FADE_SECONDS).max(1.0))
+                as f32;
+        self.rack_b_pending_clear = false;
         self.rack_a_smoothed = rack_level(self.params.rack_a_level.value());
         self.rack_b_smoothed = rack_level(self.params.rack_b_level.value());
         self.rack_smoothing_coefficient =
@@ -1644,6 +1828,10 @@ impl Plugin for NordPiano {
     fn reset(&mut self) {
         self.sustain_down = false;
         self.sustain_position = 0;
+        self.sostenuto_down = false;
+        self.soft_pedal_down = false;
+        self.rack_b_gate = if self.rack_b_was_enabled { 1.0 } else { 0.0 };
+        self.rack_b_pending_clear = false;
         for engine in [&mut self.engine, &mut self.engine_b].into_iter().flatten() {
             engine.all_notes_off();
         }
@@ -2678,5 +2866,375 @@ mod tests {
             }
         }
         assert!(maximum > 0.01, "first offline audio second was silent");
+    }
+
+    struct SyntheticTestBank {
+        pcm: Vec<i16>,
+    }
+
+    impl SyntheticTestBank {
+        fn new(freq_hz: f64) -> Self {
+            let pcm = (0..48_000)
+                .map(|i| {
+                    let phase = std::f64::consts::TAU * freq_hz * i as f64 / 48_000.0;
+                    (phase.sin() * 20_000.0) as i16
+                })
+                .collect();
+            Self { pcm }
+        }
+    }
+
+    impl nord_engine::SampleBank for SyntheticTestBank {
+        fn name(&self) -> &str {
+            "Synthetic Test"
+        }
+        fn variant(&self) -> &str {
+            "Unit"
+        }
+        fn format(&self) -> nord_engine::BankFormat {
+            nord_engine::BankFormat::Synthetic
+        }
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+        fn damper_top(&self) -> u8 {
+            90
+        }
+        fn global_gain_db(&self) -> f32 {
+            0.0
+        }
+        fn has_acoustic_resonance(&self) -> bool {
+            false
+        }
+        fn sample_count(&self) -> usize {
+            1
+        }
+        fn has_role(&self, key: u8, role: nord_engine::SampleRole) -> bool {
+            key <= 127 && role == nord_engine::SampleRole::Attack
+        }
+        fn select_voices(
+            &self,
+            key: u8,
+            velocity: u8,
+            role: nord_engine::SampleRole,
+            _mode: nord_engine::VelocityMode,
+            _soft: bool,
+            out: &mut [nord_engine::VoiceSelection],
+        ) -> usize {
+            if key <= 127
+                && velocity > 0
+                && role == nord_engine::SampleRole::Attack
+                && !out.is_empty()
+            {
+                out[0] = nord_engine::VoiceSelection {
+                    sample_index: 0,
+                    soft_shelf_db: 0.0,
+                };
+                1
+            } else {
+                0
+            }
+        }
+        fn sample_pcm(&self, idx: usize) -> Option<nord_engine::StereoPcm<'_>> {
+            (idx == 0).then_some(nord_engine::StereoPcm {
+                left: &self.pcm,
+                right: &self.pcm,
+            })
+        }
+        fn sample_metadata(&self, idx: usize, _key: u8) -> Option<nord_engine::SampleMetadata> {
+            (idx == 0).then_some(nord_engine::SampleMetadata {
+                root: 60,
+                sample_rate: 48_000,
+                tune_cents: 0.0,
+                gain: 1.0,
+                pan: [1.0, 1.0],
+                onset_rms: 0.35,
+                native_loop: None,
+                decay_db_per_sec: 0.0,
+                release_seconds: None,
+            })
+        }
+        fn sustain_loop(&self, _idx: usize) -> Option<nord_engine::SustainLoop> {
+            None
+        }
+    }
+
+    #[test]
+    fn rack_b_mute_and_reenable_ramp_smoothly_over_12ms_without_click() {
+        let rate = 48_000.0;
+        let bank_b: Arc<dyn nord_engine::SampleBank> = Arc::new(SyntheticTestBank::new(110.0));
+        let mut plugin = NordPiano::default();
+        let params = NordParams {
+            rack_a_level: IntParam::new("Rack A Volume", 0, IntRange::Linear { min: 0, max: 100 }),
+            rack_b_level: IntParam::new(
+                "Rack B Volume",
+                100,
+                IntRange::Linear { min: 0, max: 100 },
+            ),
+            rack_b_enabled: IntParam::new("Rack B Enabled", 1, IntRange::Linear { min: 0, max: 1 }),
+            ..Default::default()
+        };
+        plugin.params = Arc::new(params);
+        plugin.engine_b = Some(Engine::from_bank(bank_b, rate));
+        plugin.rack_b_was_enabled = true;
+        plugin.rack_a_smoothed = 0.0;
+        plugin.rack_b_smoothed = 1.0;
+        plugin.rack_b_gate = 1.0;
+        plugin.rack_b_gate_step = (1.0 / (rate * RACK_B_MUTE_FADE_SECONDS).max(1.0)) as f32;
+        plugin.rack_smoothing_coefficient = 1.0 - (-1.0 / (rate * 0.012)).exp() as f32;
+
+        plugin.apply_action(MidiAction::NoteOn {
+            note: 60,
+            velocity: 127,
+        });
+
+        // Advance past attack ramp to a high-amplitude sine peak so an abrupt mute would click.
+        let mut prev = [0.0_f32; 2];
+        for _ in 0..320 {
+            prev = plugin.render_mixed_frame(1.0);
+        }
+        assert!(
+            prev[0].abs() > 0.25,
+            "expected audible Rack B signal before mute, got {}",
+            prev[0]
+        );
+
+        // Disable Rack B mid-note and inspect continuity across the 12 ms fade-out.
+        Arc::get_mut(&mut plugin.params).unwrap().rack_b_enabled =
+            IntParam::new("Rack B Enabled", 0, IntRange::Linear { min: 0, max: 1 });
+        plugin.update_rack_b_enabled();
+        assert!(!plugin.rack_b_was_enabled);
+        assert!(plugin.rack_b_pending_clear);
+
+        let expected_fade_frames = (rate * RACK_B_MUTE_FADE_SECONDS).round() as usize; // 576
+        let mut max_step = 0.0_f32;
+        let mut mid_gate = 0.0_f32;
+        let mut mid_peak = 0.0_f32;
+        for frame in 0..(expected_fade_frames + 32) {
+            let cur = plugin.render_mixed_frame(1.0);
+            assert!(cur[0].is_finite() && cur[1].is_finite());
+            max_step = max_step
+                .max((cur[0] - prev[0]).abs())
+                .max((cur[1] - prev[1]).abs());
+            prev = cur;
+            if frame == expected_fade_frames / 2 {
+                mid_gate = plugin.rack_b_gate;
+            }
+            if (200..350).contains(&frame) {
+                mid_peak = mid_peak.max(cur[0].abs());
+            }
+        }
+        assert!(
+            max_step < 0.025,
+            "muting Rack B mid-note caused an audible discontinuity: max_step={max_step}"
+        );
+        assert!(
+            (0.45..=0.55).contains(&mid_gate),
+            "expected Rack B gate around 0.5 at 6ms, got {mid_gate}"
+        );
+        assert!(
+            mid_peak > 0.05,
+            "expected smooth audible decay midway through 12ms fade, got mid_peak={mid_peak}"
+        );
+        assert_eq!(plugin.rack_b_gate, 0.0);
+        assert!(!plugin.rack_b_pending_clear);
+        assert_eq!(
+            plugin.engine_b.as_ref().unwrap().active_voices(),
+            0,
+            "deferred all_notes_off must clear Rack B voices once fade reaches 0"
+        );
+        assert_eq!(plugin.render_mixed_frame(1.0), [0.0, 0.0]);
+
+        // Re-enable Rack B and verify smooth 12 ms fade-in back to unity gate.
+        Arc::get_mut(&mut plugin.params).unwrap().rack_b_enabled =
+            IntParam::new("Rack B Enabled", 1, IntRange::Linear { min: 0, max: 1 });
+        plugin.update_rack_b_enabled();
+        plugin.apply_action(MidiAction::NoteOn {
+            note: 60,
+            velocity: 127,
+        });
+        prev = [0.0; 2];
+        let mut fade_in_max_step = 0.0_f32;
+        let mut mid_in_gate = 0.0_f32;
+        for frame in 0..(expected_fade_frames + 16) {
+            let cur = plugin.render_mixed_frame(1.0);
+            fade_in_max_step = fade_in_max_step
+                .max((cur[0] - prev[0]).abs())
+                .max((cur[1] - prev[1]).abs());
+            prev = cur;
+            if frame == expected_fade_frames / 2 {
+                mid_in_gate = plugin.rack_b_gate;
+            }
+        }
+        assert!(
+            fade_in_max_step < 0.025,
+            "re-enabling Rack B caused a discontinuity: max_step={fade_in_max_step}"
+        );
+        assert!(
+            (0.45..=0.55).contains(&mid_in_gate),
+            "expected fade-in gate around 0.5 at 6ms, got {mid_in_gate}"
+        );
+        assert_eq!(plugin.rack_b_gate, 1.0);
+
+        // Toggle OFF briefly (mid-fade) then back ON before reaching 0: must cancel pending
+        // clear without killing active voices or clicking.
+        Arc::get_mut(&mut plugin.params).unwrap().rack_b_enabled =
+            IntParam::new("Rack B Enabled", 0, IntRange::Linear { min: 0, max: 1 });
+        plugin.update_rack_b_enabled();
+        let mut mid_toggle_max_step = 0.0_f32;
+        for _ in 0..200 {
+            let cur = plugin.render_mixed_frame(1.0);
+            mid_toggle_max_step = mid_toggle_max_step
+                .max((cur[0] - prev[0]).abs())
+                .max((cur[1] - prev[1]).abs());
+            prev = cur;
+        }
+        assert!(plugin.rack_b_gate > 0.5 && plugin.rack_b_gate < 0.75);
+        Arc::get_mut(&mut plugin.params).unwrap().rack_b_enabled =
+            IntParam::new("Rack B Enabled", 1, IntRange::Linear { min: 0, max: 1 });
+        plugin.update_rack_b_enabled();
+        assert!(!plugin.rack_b_pending_clear);
+        assert_eq!(plugin.engine_b.as_ref().unwrap().active_voices(), 1);
+        for _ in 0..256 {
+            let cur = plugin.render_mixed_frame(1.0);
+            mid_toggle_max_step = mid_toggle_max_step
+                .max((cur[0] - prev[0]).abs())
+                .max((cur[1] - prev[1]).abs());
+            prev = cur;
+        }
+        assert!(
+            mid_toggle_max_step < 0.025,
+            "mid-fade re-enable caused a discontinuity: max_step={mid_toggle_max_step}"
+        );
+        assert_eq!(plugin.rack_b_gate, 1.0);
+    }
+
+    #[test]
+    fn pedal_state_synchronizes_across_rack_a_and_rack_b_hot_swaps_and_reenable() {
+        let rate = 48_000.0;
+        let bank: Arc<dyn nord_engine::SampleBank> = Arc::new(SyntheticTestBank::new(261.625565));
+        let mut plugin = NordPiano::default();
+        let params = NordParams {
+            rack_b_enabled: IntParam::new("Rack B Enabled", 1, IntRange::Linear { min: 0, max: 1 }),
+            ..Default::default()
+        };
+        plugin.params = Arc::new(params);
+        plugin.engine = Some(Engine::from_bank(Arc::clone(&bank), rate));
+        plugin.engine_b = Some(Engine::from_bank(Arc::clone(&bank), rate));
+        plugin.rack_b_was_enabled = true;
+        plugin.rack_b_gate = 1.0;
+        plugin.rack_b_gate_step = 1.0;
+
+        // 1. Half-pedal (CC64=48) + sostenuto + soft pedal: verify Rack A hot-swap preserves exact state.
+        plugin.apply_action(MidiAction::SustainPosition(48));
+        plugin.apply_action(MidiAction::Sostenuto(true));
+        plugin.apply_action(MidiAction::SoftPedal(true));
+        assert!(!plugin.sustain_down);
+        assert_eq!(plugin.sustain_position, 48);
+
+        let kind_a = selected_piano(&plugin.params);
+        let gen_a1 = plugin.ui.status.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        plugin
+            .ui
+            .status
+            .requested
+            .store(kind_a as u8, Ordering::Release);
+        plugin
+            .loaded_sender
+            .try_send(Loaded {
+                request: Request {
+                    kind: kind_a,
+                    generation: gen_a1,
+                    sample_rate: rate,
+                },
+                engine: Engine::from_bank(Arc::clone(&bank), rate),
+            })
+            .unwrap();
+        plugin.receive_ready_engine();
+        assert!(!plugin.sustain_down);
+        assert_eq!(plugin.sustain_position, 48);
+        let eng_a = plugin.engine.as_ref().unwrap();
+        assert_eq!(eng_a.sustain_position(), 48);
+        assert!(eng_a.sostenuto_down());
+        assert!(eng_a.soft_pedal_down());
+
+        // 2. Full sustain (CC64=96) + sostenuto + soft pedal across BOTH Rack A and Rack B hot-swaps.
+        plugin.apply_action(MidiAction::SustainPosition(96));
+        assert!(plugin.sustain_down);
+        assert_eq!(plugin.sustain_position, 96);
+
+        let gen_a2 = plugin.ui.status.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        plugin
+            .loaded_sender
+            .try_send(Loaded {
+                request: Request {
+                    kind: kind_a,
+                    generation: gen_a2,
+                    sample_rate: rate,
+                },
+                engine: Engine::from_bank(Arc::clone(&bank), rate),
+            })
+            .unwrap();
+        plugin.receive_ready_engine();
+        assert!(plugin.sustain_down);
+        assert_eq!(plugin.sustain_position, 96);
+        let eng_a = plugin.engine.as_ref().unwrap();
+        assert_eq!(eng_a.sustain_position(), 96);
+        assert!(eng_a.sostenuto_down());
+        assert!(eng_a.soft_pedal_down());
+
+        let kind_b = selected_piano_b(&plugin.params);
+        let gen_b = plugin.ui_b.status.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        plugin
+            .ui_b
+            .status
+            .requested
+            .store(kind_b as u8, Ordering::Release);
+        plugin
+            .loaded_sender_b
+            .try_send(Loaded {
+                request: Request {
+                    kind: kind_b,
+                    generation: gen_b,
+                    sample_rate: rate,
+                },
+                engine: Engine::from_bank(Arc::clone(&bank), rate),
+            })
+            .unwrap();
+        plugin.receive_ready_engine_b();
+        let eng_b = plugin.engine_b.as_ref().unwrap();
+        assert_eq!(eng_b.sustain_position(), 96);
+        assert!(eng_b.sostenuto_down());
+        assert!(eng_b.soft_pedal_down());
+
+        // Behavioral check: NoteOn + NoteOff while CC64=96 remains held on both swapped engines.
+        plugin.apply_action(MidiAction::NoteOn {
+            note: 60,
+            velocity: 100,
+        });
+        plugin.apply_action(MidiAction::NoteOff(60));
+        for _ in 0..2_048 {
+            plugin.render_mixed_frame(1.0);
+        }
+        assert_eq!(plugin.engine.as_ref().unwrap().active_voices(), 1);
+        assert_eq!(plugin.engine_b.as_ref().unwrap().active_voices(), 1);
+
+        // 3. Disable Rack B (completes fade & clears Rack B), then re-enable: must re-sync all 3 pedals.
+        Arc::get_mut(&mut plugin.params).unwrap().rack_b_enabled =
+            IntParam::new("Rack B Enabled", 0, IntRange::Linear { min: 0, max: 1 });
+        plugin.update_rack_b_enabled();
+        plugin.render_mixed_frame(1.0);
+        plugin.render_mixed_frame(1.0);
+        assert_eq!(plugin.engine_b.as_ref().unwrap().sustain_position(), 0);
+        assert!(!plugin.engine_b.as_ref().unwrap().sostenuto_down());
+        assert!(!plugin.engine_b.as_ref().unwrap().soft_pedal_down());
+
+        Arc::get_mut(&mut plugin.params).unwrap().rack_b_enabled =
+            IntParam::new("Rack B Enabled", 1, IntRange::Linear { min: 0, max: 1 });
+        plugin.update_rack_b_enabled();
+        let eng_b = plugin.engine_b.as_ref().unwrap();
+        assert_eq!(eng_b.sustain_position(), 96);
+        assert!(eng_b.sostenuto_down());
+        assert!(eng_b.soft_pedal_down());
     }
 }
